@@ -36,13 +36,57 @@ function adfToText(node) {
 // ID field story point & acceptance criteria berbeda-beda per site, jadi
 // dicari dulu lewat /rest/api/3/field berdasarkan nama field-nya.
 
+// ---- Discovery field ------------------------------------------------------
+// ID field story point & acceptance criteria berbeda-beda per site, jadi
+// dicari dulu lewat /rest/api/3/field berdasarkan nama field-nya.
+//
+// Nama field story point TIDAK konsisten antar site: standar Jira Cloud
+// adalah 'Story point estimate', tapi ada site yang field-nya bernama
+// 'Story Points' / 'Story Point', dan clauseNames field standar pun
+// memuat 'Story Points'. Karena itu pencocokan dilakukan berperingkat —
+// nama standar persis dulu, lalu nama 'Story Points', lalu nama apa pun
+// yang mengandung 'story point', lalu clauseNames — supaya field yang
+// paling mungkin benar yang terpilih kalau ada beberapa kandidat.
+// Skema angka diutamakan tapi tidak wajib: ada site yang field-nya
+// berskema lain / tanpa skema, dan menolaknya berarti seluruh estimasi
+// hilang (bug E2E ronde 3: panel bilang "No story point estimate"
+// padahal Jira menampilkan Story Points 3 di issue itu).
+function storyPointsRank(f) {
+  const name = String(f.name || '').toLowerCase();
+  const clauses = (f.clauseNames || []).map((c) => String(c).toLowerCase());
+  const numeric = !f.schema || f.schema.type === 'number'
+    || /float|number/i.test(String((f.schema && f.schema.custom) || ''));
+  if (name === 'story point estimate') return numeric ? 0 : 1;
+  if (name === 'story points' || name === 'story point') return numeric ? 2 : 3;
+  if (/story\s*points?/.test(name)) return numeric ? 4 : 5;
+  if (clauses.some((c) => /story\s*points?/.test(c))) return numeric ? 6 : 7;
+  return -1;
+}
+
 async function discoverFields(request) {
   const fields = await request('GET', '/rest/api/3/field');
-  const byName = (name) => (fields || []).find((f) => f.name === name);
-  const storyPoints = byName('Story point estimate')
-    || (fields || []).find((f) => /story point/i.test(f.name || '')
-      && f.schema && f.schema.type === 'number');
-  const acceptanceCriteria = (fields || [])
+  const list = fields || [];
+  let storyPoints = null;
+  let bestRank = Infinity;
+  for (const f of list) {
+    const rank = storyPointsRank(f);
+    if (rank >= 0 && rank < bestRank) {
+      bestRank = rank;
+      storyPoints = f;
+    }
+  }
+  if (!storyPoints) {
+    // Diagnostik: kalau field tidak ketemu, catat di Forge logs supaya
+    // ronde debug berikutnya tidak menebak-nebak nama field di site ini.
+    // Hanya nama field yang mengandung 'point'/'estimate' yang dicatat
+    // (bukan seluruh daftar) supaya log tetap ringkas.
+    const hints = list.map((f) => f.name).filter((n) => /point|estimate/i.test(n || ''));
+    console.warn(
+      `Sprint Ready: story point field not found among ${list.length} fields`
+      + (hints.length ? ` (fields mentioning point/estimate: ${hints.slice(0, 10).join(', ')})` : ''),
+    );
+  }
+  const acceptanceCriteria = list
     .find((f) => /acceptance criteria/i.test(f.name || ''));
   return {
     storyPoints: storyPoints ? storyPoints.id : null,
@@ -110,13 +154,19 @@ function normalizeIssue(raw, fieldIds) {
   const fields = raw.fields || {};
   const statusCategory = fields.status && fields.status.statusCategory
     ? fields.status.statusCategory.key : null;
+  // Nilai story point: angka langsung, atau string numerik ("3") — ada
+  // site/respons yang mengembalikannya sebagai string. String kosong
+  // atau bukan angka tetap null (jangan menebak 0).
   const spRaw = fieldIds.storyPoints ? fields[fieldIds.storyPoints] : undefined;
+  const spNum = typeof spRaw === 'number' ? spRaw
+    : (typeof spRaw === 'string' && spRaw.trim() !== '' && Number.isFinite(Number(spRaw))
+      ? Number(spRaw) : null);
   return {
     key: raw.key,
     summary: fields.summary || '',
     description: adfToText(fields.description).trim(),
     status: statusCategory === 'done' ? 'Done' : (fields.status ? fields.status.name : 'To Do'),
-    storyPoints: typeof spRaw === 'number' ? spRaw : null,
+    storyPoints: spNum,
     acceptanceCriteria: extractAcceptanceCriteria(fields, fieldIds),
     components: (fields.components || []).map((c) => c.name),
     labels: fields.labels || [],

@@ -226,6 +226,21 @@ function storyPointsValue(fields, fieldIds) {
   return null;
 }
 
+// Nilai story point PER KANDIDAT (id field -> angka|null) — dipakai
+// jalur baca otoritatif (lihat resolveStoryPointField + applyStoryPointField
+// di bawah): setelah field proyek diketahui dari editmeta, nilai yang
+// dipakai adalah nilai di field ITU saja, bukan kandidat pertama yang
+// berisi angka. Tanpa peta ini, normalizeIssue sudah membuang informasi
+// field mana yang berisi nilai, sehingga pembacaan ulang per field
+// tidak mungkin lagi.
+function storyPointCandidateValues(fields, fieldIds) {
+  const out = {};
+  for (const id of storyPointCandidateIds(fieldIds)) {
+    out[id] = toStoryPoints(fields[id]);
+  }
+  return out;
+}
+
 // Nilai field Sprint dari satu issue: di REST API v3 berupa objek
 // {id, state ('closed'/'active'/'future'), name, startDate, endDate,
 // completeDate, boardId}; ada respons yang mengembalikannya sebagai
@@ -254,6 +269,15 @@ function normalizeIssue(raw, fieldIds) {
     description: adfToText(fields.description).trim(),
     status: statusCategory === 'done' ? 'Done' : (fields.status ? fields.status.name : 'To Do'),
     storyPoints: storyPointsValue(fields, fieldIds),
+    // Nilai per kandidat field (lihat storyPointCandidateValues): nilai
+    // default `storyPoints` di atas adalah kandidat pertama yang berisi
+    // angka (warisan ronde 4 — benar kalau hanya satu field mirip, tapi
+    // bisa membaca field yang SALAH kalau ada dua field mirip dan yang
+    // berperingkat terbaik berisi salinan nyasar). Pemanggil yang sudah
+    // tahu field otoritatif proyek/issue (resolveStoryPointField) HARUS
+    // memanggil applyStoryPointField untuk menimpa `storyPoints` dengan
+    // nilai dari field itu — lihat fetchBacklog / fetchIssueByKey.
+    storyPointValues: storyPointCandidateValues(fields, fieldIds),
     acceptanceCriteria: extractAcceptanceCriteria(fields, fieldIds),
     components: (fields.components || []).map((c) => c.name),
     labels: fields.labels || [],
@@ -296,6 +320,18 @@ async function fetchBacklog(request, projectKey) {
       `project = ${projectKey} AND statusCategory = Done ORDER BY resolved DESC, updated DESC`, fieldIds,
       MAX_DONE_ISSUES),
   ]);
+  // Baca dari field yang SAMA dengan yang ditulis applyEstimate: field
+  // otoritatif proyek ini dari editmeta (lihat resolveStoryPointField).
+  // Tanpa langkah ini, SRD-7 terbaca storyPoints = 5 dari salinan nyasar
+  // di field rank 0 dan panel mengira estimasi sudah terpasang. Kalau
+  // field tidak bisa ditentukan (editmeta gagal), biarkan pembacaan lama
+  // (kandidat pertama yang berisi angka) — lihat resolveStoryPointField.
+  const fieldId = await resolveProjectStoryPointField(
+    request, backlog.length ? backlog : done, fieldIds);
+  if (fieldId) {
+    for (const issue of backlog) applyStoryPointField(issue, fieldId);
+    for (const issue of done) applyStoryPointField(issue, fieldId);
+  }
   return { backlog, done, fieldIds };
 }
 
@@ -304,7 +340,12 @@ async function fetchIssueByKey(request, issueKey) {
   const raw = await request('GET',
     `/rest/api/3/issue/${encodeURIComponent(issueKey)}`
     + `?fields=${issueFields(fieldIds).join(',')}`);
-  return { issue: normalizeIssue(raw, fieldIds), fieldIds };
+  const issue = normalizeIssue(raw, fieldIds);
+  // Sama seperti fetchBacklog: baca dari field otoritatif issue ini,
+  // bukan kandidat pertama yang berisi angka.
+  const fieldId = await resolveStoryPointField(request, issueKey, fieldIds);
+  if (fieldId) applyStoryPointField(issue, fieldId);
+  return { issue, fieldIds };
 }
 
 // ---- Velocity dari sprint yang sudah selesai ------------------------------
@@ -440,6 +481,80 @@ async function fetchIssueEditMeta(request, issueKey) {
   return new Set(Object.keys(fields));
 }
 
+// ---- Jalur BACA otoritatif: field story point yang SAMA dengan tulis -----
+// Bug lanjutan 10 Des 2026 (verifikasi live fix v3.8.0 GAGAL 13:06 WIB):
+// applyEstimate sudah menulis ke field yang benar (editmeta), tapi jalur
+// BACA masih memakai `storyPointsValue` — kandidat pertama yang berisi
+// angka di daftar site-wide. Di SRD-7, kandidat berperingkat terbaik
+// ('Story point estimate', rank 0) masih berisi 5 dari tulis buggy lama,
+// jadi panel membaca storyPoints = 5, mengira estimasi "already set",
+// dan TIDAK menampilkan tombol Approve — padahal field Story Points asli
+// yang dibaca board masih kosong. Tidak ada jalan Approve ulang, jadi
+// path tulis yang sudah diperbaiki tidak pernah jalan untuk SRD-7.
+//
+// Perbaikan: jalur baca memakai field yang SAMA dengan jalur tulis —
+// kandidat berperingkat terbaik yang ADA di editmeta issue/proyek itu.
+// Kalau field otoritatif itu kosong, storyPoints = null (estimasi belum
+// terpasang, tombol Approve tampil), MESKIPUN kandidat lain berisi angka
+// (itu salinan nyasar yang akan dibersihkan saat Approve diklik).
+//
+// Batasan yang disadari: satu proyek diasumsikan memakai SATU field
+// story point untuk semua issue-nya (benar untuk company-managed, dan
+// untuk team-managed yang field-nya 'Story point estimate'). Kalau
+// proyek mencampur tipe issue dengan layar edit berbeda, field diambil
+// dari beberapa issue pertama sampai ketemu (resolveProjectStoryPointField
+// mencoba sampai 3 issue) — masih satu field per proyek.
+
+// Kandidat berperingkat terbaik yang ada di himpunan field yang bisa
+// diedit di issue ini — aturan yang SAMA dengan target tulis
+// applyEstimate. Mengembalikan id field, atau null kalau tidak ada
+// kandidat yang bisa diedit di issue ini.
+function pickEditableStoryPointField(candidates, editable) {
+  return candidates.find((id) => editable.has(id)) || null;
+}
+
+// Field story point otoritatif untuk SATU issue (atau null kalau tidak
+// bisa ditentukan). Best-effort dengan sengaja: kalau editmeta gagal
+// (API error / izin / fake lama yang tidak memodelkannya), kembalikan
+// null dan pemanggil memakai pembacaan lama (kandidat pertama yang
+// berisi angka) — lebih baik menampilkan nilai yang mungkin dari field
+// lain daripada menggagalkan seluruh pemuatan halaman karena satu
+// panggilan editmeta. Kegagalan dicatat warn supaya terlihat di logs.
+async function resolveStoryPointField(request, issueKey, fieldIds) {
+  try {
+    const editable = await fetchIssueEditMeta(request, issueKey);
+    return pickEditableStoryPointField(storyPointCandidateIds(fieldIds), editable);
+  } catch (e) {
+    console.warn(`Sprint Ready: could not resolve story point field for ${issueKey}`
+      + ` via editmeta (${e.message}) — falling back to first available value`);
+    return null;
+  }
+}
+
+// Field story point otoritatif untuk satu PROYEK: coba editmeta beberapa
+// issue pertama (maks 3) sampai satu menghasilkan field — tipe issue
+// berbeda bisa punya layar edit berbeda (mis. Epic tanpa field story
+// point), jadi satu issue pertama belum tentu mewakili proyek. Kalau
+// tidak ada yang menghasilkan field -> null (pemanggil memakai
+// pembacaan lama).
+async function resolveProjectStoryPointField(request, issues, fieldIds, maxAttempts = 3) {
+  for (const issue of (issues || []).slice(0, maxAttempts)) {
+    const fieldId = await resolveStoryPointField(request, issue.key, fieldIds);
+    if (fieldId) return fieldId;
+  }
+  return null;
+}
+
+// Timpa `issue.storyPoints` dengan nilai dari field otoritatif saja.
+// Issue yang field-nya kosong -> storyPoints null, sekalipun kandidat
+// lain berisi angka (salinan nyasar — bukan estimasi yang diakui board).
+function applyStoryPointField(issue, fieldId) {
+  if (!fieldId || !issue || !issue.storyPointValues) return issue;
+  const v = issue.storyPointValues[fieldId];
+  issue.storyPoints = typeof v === 'number' ? v : null;
+  return issue;
+}
+
 // GET mentah satu issue (JSON Jira apa adanya, tanpa normalisasi) —
 // dipakai applyEstimate buat VERIFIKASI tulis: yang dicek adalah nilai
 // di field target persis, bukan nilai hasil storyPointsValue (yang
@@ -485,7 +600,7 @@ async function applyEstimate(request, issueKey, points) {
     throw new Error('Story point field not found on this site — cannot set an estimate');
   }
   const editable = await fetchIssueEditMeta(request, key);
-  const target = candidates.find((id) => editable.has(id)) || null;
+  const target = pickEditableStoryPointField(candidates, editable);
   if (!target) {
     throw new Error(
       `No story point field is editable on ${key} — cannot set an estimate`
@@ -588,6 +703,9 @@ module.exports = {
   discoverFields,
   fetchIssueEditMeta,
   fetchIssueRaw,
+  resolveStoryPointField,
+  resolveProjectStoryPointField,
+  applyStoryPointField,
   normalizeIssue,
   normalizeLinks,
   extractAcceptanceCriteria,

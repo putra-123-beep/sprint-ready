@@ -43,16 +43,33 @@ function issueSimilarity(target, done, weights = { text: 0.6, components: 0.2, l
 // Median dipilih supaya 1 issue ekstrem tidak menarik estimasi.
 // Kalau tidak ada yang mirip: suggestedPoints null + confidence 'none' —
 // jangan ngarang angka.
+//
+// "Selesai" ditentukan oleh status ('Done', dari statusCategory Jira) —
+// BUKAN oleh Resolution/resolutiondate. Di banyak site, terutama
+// team-managed dengan simplified workflow, issue Done sering tetap
+// ber-Resolution "Unresolved" sehingga resolutiondate-nya null; menolak
+// issue seperti itu berarti fitur ini mati di site tersebut (kejadian
+// nyata di proyek demo SRD, 10 Des 2026: 6 issue Done ber-story point
+// tidak dipakai sebagai bukti sampai Resolution diubah jadi "Done").
+// Cycle time: resolved kalau ada; kalau tidak, updated sebagai proksi
+// jujur waktu selesai (biasanya saat issue dipindah ke Done); terakhir
+// created (cycle 0 hari). Bukti yang memakai proksi ditandai
+// cycleApproximate: true supaya tidak dikira tanggal resolved beneran.
+function completionEnd(issue) {
+  return issue.resolved || issue.updated || issue.created || null;
+}
+
 function suggestEstimate(target, doneIssues, options = {}) {
   const { minSimilarity = 0.25, maxEvidence = 3 } = options;
   const candidates = (doneIssues || [])
     .filter((d) => d.status === 'Done'
       && typeof d.storyPoints === 'number' && d.storyPoints > 0
-      && d.created && d.resolved)
+      && d.created && completionEnd(d))
     .map((d) => ({
       issue: d,
       ...issueSimilarity(target, d, undefined, options.tokenCache),
-      cycleDays: daysBetween(d.created, d.resolved),
+      cycleDays: daysBetween(d.created, completionEnd(d)),
+      cycleApproximate: !d.resolved,
     }))
     .filter((c) => c.score >= minSimilarity && c.cycleDays !== null)
     .sort((a, b) => b.score - a.score)
@@ -84,6 +101,7 @@ function suggestEstimate(target, doneIssues, options = {}) {
       summary: c.issue.summary,
       storyPoints: c.issue.storyPoints,
       cycleDays: c.cycleDays,
+      cycleApproximate: c.cycleApproximate,
       similarity: round2(c.score),
     })),
     pointsSpread: Math.max(...points) - Math.min(...points),

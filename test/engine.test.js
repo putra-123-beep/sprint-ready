@@ -79,14 +79,23 @@ describe('estimate (saran story point dari riwayat)', () => {
     assert.match(r.reason, /No similar completed issues/);
   });
 
-  it('abaikan issue Done tanpa story point & tanpa tanggal selesai', () => {
+  // Aturan lama "Done tanpa tanggal resolved diabaikan" DIBATALKAN
+  // (temuan 1, 10 Des 2026): di simplified workflow, Done sering tetap
+  // ber-Resolution "Unresolved" sehingga resolutiondate null — menolaknya
+  // mematikan estimasi. Yang tetap diabaikan: tanpa story point.
+  // SR-98 (tanpa resolved, tapi Done + ber-poin) kini dipakai dengan
+  // cycle dari updated (cycleApproximate: true).
+  it('abaikan issue Done tanpa story point; Done tanpa tanggal resolved tetap dipakai', () => {
     const extra = [
       { ...byKey('SR-1'), key: 'SR-99', storyPoints: null },
       { ...byKey('SR-1'), key: 'SR-98', resolved: null },
     ];
     const r = suggestEstimate(byKey('SR-7'), [...done, ...extra]);
-    assert.equal(r.evidence.length, 1);
-    assert.equal(r.evidence[0].key, 'SR-1');
+    assert.equal(r.evidence.length, 2);
+    assert.deepEqual(r.evidence.map((e) => e.key), ['SR-1', 'SR-98']);
+    assert.equal(r.evidence[0].cycleApproximate, false);
+    assert.equal(r.evidence[1].cycleApproximate, true);
+    assert.equal(r.evidence[1].cycleDays, 7);
   });
 
   it('median: ganjil ambil tengah, genap rata-rata dua tengah', () => {

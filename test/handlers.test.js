@@ -154,6 +154,7 @@ describe('jira: normalisasi JSON Jira -> engine', () => {
       storyPoints: 'customfield_10016',
       storyPointCandidates: ['customfield_10016'],
       acceptanceCriteria: 'customfield_10099',
+      sprintField: null,
     });
   });
 });

@@ -11,7 +11,10 @@
 const MAX_ISSUES = 500;
 const PAGE_SIZE = 100;
 // Riwayat selesai yang diambil buat bukti estimasi: cukup 100 issue Done
-// terbaru (ORDER BY resolved DESC). Estimasi hanya butuh maksimal 3 bukti
+// terbaru (ORDER BY resolved DESC, updated DESC — updated sebagai tiebreak
+// supaya Done tanpa resolutiondate (Resolution "Unresolved", umum di
+// simplified workflow) tetap terurut dari yang terbaru, bukan tenggelam
+// di bawah issue yang punya resolutiondate). Estimasi hanya butuh maksimal
 // paling mirip per item, dan bukti paling relevan hampir selalu ada di
 // pekerjaan terbaru proyek yang sama — mengambil 500 Done berarti 5
 // halaman request + 5x kandidat kemiripan yang harus dihitung, tanpa
@@ -108,10 +111,18 @@ async function discoverFields(request) {
   }
   const acceptanceCriteria = list
     .find((f) => /acceptance criteria/i.test(f.name || ''));
+  // Field Sprint (buat velocity fallback lewat JQL, lihat fetchVelocity):
+  // nama persis 'Sprint', atau schema.custom GreenHopper. ID-nya
+  // site-specific (mis. customfield_10020) jadi harus di-discovery,
+  // bukan di-hardcode. Tidak ketemu -> null (fallback velocity tidak
+  // jalan, tapi app tetap jalan tanpa velocity).
+  const sprintFieldObj = list.find((f) => String(f.name || '').toLowerCase() === 'sprint')
+    || list.find((f) => /sprint/i.test(String((f.schema && f.schema.custom) || '')));
   return {
     storyPoints,
     storyPointCandidates: candidates,
     acceptanceCriteria: acceptanceCriteria ? acceptanceCriteria.id : null,
+    sprintField: sprintFieldObj ? sprintFieldObj.id : null,
   };
 }
 
@@ -131,6 +142,9 @@ function issueFields(fieldIds) {
     if (!fields.includes(id)) fields.push(id);
   }
   if (fieldIds.acceptanceCriteria) fields.push(fieldIds.acceptanceCriteria);
+  if (fieldIds.sprintField && !fields.includes(fieldIds.sprintField)) {
+    fields.push(fieldIds.sprintField);
+  }
   return fields;
 }
 
@@ -203,6 +217,24 @@ function storyPointsValue(fields, fieldIds) {
   return null;
 }
 
+// Nilai field Sprint dari satu issue: di REST API v3 berupa objek
+// {id, state ('closed'/'active'/'future'), name, startDate, endDate,
+// completeDate, boardId}; ada respons yang mengembalikannya sebagai
+// array (ambil elemen terakhir = sprint terkini). Bukan objek / tanpa
+// id dan nama -> null.
+function parseSprintField(raw) {
+  const obj = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+  if (!obj || typeof obj !== 'object') return null;
+  if (obj.id === undefined && !obj.name) return null;
+  return {
+    id: obj.id ?? null,
+    name: obj.name || null,
+    state: obj.state ? String(obj.state).toLowerCase() : null,
+    completeDate: obj.completeDate || null,
+    endDate: obj.endDate || null,
+  };
+}
+
 function normalizeIssue(raw, fieldIds) {
   const fields = raw.fields || {};
   const statusCategory = fields.status && fields.status.statusCategory
@@ -220,6 +252,7 @@ function normalizeIssue(raw, fieldIds) {
     created: fields.created || null,
     updated: fields.updated || null,
     resolved: fields.resolutiondate || null,
+    sprint: fieldIds.sprintField ? parseSprintField(fields[fieldIds.sprintField]) : null,
   };
 }
 
@@ -251,7 +284,7 @@ async function fetchBacklog(request, projectKey) {
     fetchIssuesByJql(request,
       `project = ${projectKey} AND statusCategory != Done ORDER BY rank ASC`, fieldIds),
     fetchIssuesByJql(request,
-      `project = ${projectKey} AND statusCategory = Done ORDER BY resolved DESC`, fieldIds,
+      `project = ${projectKey} AND statusCategory = Done ORDER BY resolved DESC, updated DESC`, fieldIds,
       MAX_DONE_ISSUES),
   ]);
   return { backlog, done, fieldIds };
@@ -265,46 +298,115 @@ async function fetchIssueByKey(request, issueKey) {
   return { issue: normalizeIssue(raw, fieldIds), fieldIds };
 }
 
-// ---- Velocity dari sprint yang sudah selesai (Agile API) -------------------
+// ---- Velocity dari sprint yang sudah selesai ------------------------------
 // Median story point yang diselesaikan per sprint tertutup terakhir.
+// Dua jalur, supaya satu kegagalan API tidak mematikan velocity:
+//
+// Jalur 1 — Agile API: board proyek -> sprint state=closed -> jumlahkan
+// story point issue Done per sprint. Ini jalur yang didokumentasikan
+// Atlassian, tapi belum pernah terbukti jalan live di app ini (endpoint
+// board/sprint Agile belum pernah sukses dipanggil) dan di proyek
+// team-managed perilakunya bisa berbeda.
+// Jalur 2 — JQL fallback: baca field Sprint di issue Done
+// (`project = X AND statusCategory = Done AND sprint IS NOT EMPTY`),
+// kelompokkan per sprint tertutup, jumlahkan poinnya. JQL search terbukti
+// jalan di semua proyek. Dipakai kalau jalur 1 mengembalikan null /
+// melempar error.
+//
 // Semua kegagalan (tidak ada board, tidak ada sprint, API tidak tersedia)
 // mengembalikan null — pemanggil harus menangani "kapasitas tidak diketahui"
-// tanpa melempar error ke user.
+// tanpa melempar error ke user. Tiap cabang gagal mencatat SATU baris
+// console.warn (alasan tiap jalur) supaya Forge logs menunjukkan penyebab
+// sebenarnya, bukan sekadar "No velocity history".
+
+// Median dari daftar angka (dipakai kedua jalur velocity di bawah).
+function medianOf(numbers) {
+  if (!numbers.length) return null;
+  const sorted = [...numbers].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+async function fetchVelocityAgile(request, projectKey, fieldIds) {
+  const boards = await request('GET',
+    `/rest/agile/1.0/board?projectKeyOrId=${encodeURIComponent(projectKey)}&maxResults=5`);
+  const board = (boards.values || [])[0];
+  if (!board) return { velocity: null, reason: 'no board for project' };
+  const sprints = await request('GET',
+    `/rest/agile/1.0/board/${board.id}/sprint?state=closed&maxResults=5`);
+  const closed = (sprints.values || []).slice(-3);
+  if (!closed.length) return { velocity: null, reason: 'no closed sprints on board' };
+  const totals = [];
+  for (const sprint of closed) {
+    const spFields = storyPointCandidateIds(fieldIds)
+      .map((id) => encodeURIComponent(id)).join(',');
+    const page = await request('GET',
+      `/rest/agile/1.0/sprint/${sprint.id}/issue`
+      + `?fields=status${spFields ? `,${spFields}` : ''}&maxResults=100`);
+    let sum = 0;
+    for (const raw of page.issues || []) {
+      const done = raw.fields.status
+        && raw.fields.status.statusCategory
+        && raw.fields.status.statusCategory.key === 'done';
+      const pts = storyPointsValue(raw.fields, fieldIds);
+      if (done && typeof pts === 'number') sum += pts;
+    }
+    if (sum > 0) totals.push(sum);
+  }
+  if (!totals.length) return { velocity: null, reason: 'closed sprints have no completed points' };
+  return { velocity: medianOf(totals), reason: null };
+}
+
+async function fetchVelocityJql(request, projectKey, fieldIds) {
+  if (!fieldIds.sprintField) return { velocity: null, reason: 'sprint field not found on site' };
+  const done = await fetchIssuesByJql(request,
+    `project = ${projectKey} AND statusCategory = Done AND sprint IS NOT EMPTY ORDER BY resolved DESC, updated DESC`,
+    fieldIds, MAX_DONE_ISSUES);
+  const bySprint = new Map();
+  for (const issue of done) {
+    const s = issue.sprint;
+    if (!s || s.state !== 'closed') continue;
+    if (typeof issue.storyPoints !== 'number') continue;
+    const key = s.id ?? s.name;
+    const entry = bySprint.get(key) || { total: 0, completeDate: '' };
+    entry.total += issue.storyPoints;
+    const cd = s.completeDate || s.endDate || '';
+    if (cd && cd > entry.completeDate) entry.completeDate = cd;
+    bySprint.set(key, entry);
+  }
+  const totals = [...bySprint.values()]
+    .filter((e) => e.total > 0)
+    .sort((a, b) => String(b.completeDate).localeCompare(String(a.completeDate)))
+    .slice(0, 3)
+    .map((e) => e.total);
+  if (!totals.length) return { velocity: null, reason: 'no Done issues in closed sprints' };
+  return { velocity: medianOf(totals), reason: null };
+}
 
 async function fetchVelocity(request, projectKey) {
   try {
     const fieldIds = await discoverFields(request);
-    if (!fieldIds.storyPoints) return null;
-    const boards = await request('GET',
-      `/rest/agile/1.0/board?projectKeyOrId=${encodeURIComponent(projectKey)}&maxResults=5`);
-    const board = (boards.values || [])[0];
-    if (!board) return null;
-    const sprints = await request('GET',
-      `/rest/agile/1.0/board/${board.id}/sprint?state=closed&maxResults=5`);
-    const closed = (sprints.values || []).slice(-3);
-    const totals = [];
-    for (const sprint of closed) {
-      const spFields = storyPointCandidateIds(fieldIds)
-        .map((id) => encodeURIComponent(id)).join(',');
-      const page = await request('GET',
-        `/rest/agile/1.0/sprint/${sprint.id}/issue`
-        + `?fields=status${spFields ? `,${spFields}` : ''}&maxResults=100`);
-      let sum = 0;
-      for (const raw of page.issues || []) {
-        const done = raw.fields.status
-          && raw.fields.status.statusCategory
-          && raw.fields.status.statusCategory.key === 'done';
-        const pts = storyPointsValue(raw.fields, fieldIds);
-        if (done && typeof pts === 'number') sum += pts;
-      }
-      if (sum > 0) totals.push(sum);
+    if (!fieldIds.storyPoints) {
+      console.warn(`Sprint Ready: no velocity for ${projectKey}: story point field not found`);
+      return null;
     }
-    if (!totals.length) return null;
-    totals.sort((a, b) => a - b);
-    const mid = Math.floor(totals.length / 2);
-    return totals.length % 2 === 1
-      ? totals[mid]
-      : (totals[mid - 1] + totals[mid]) / 2;
+    let agile = { velocity: null, reason: 'not attempted' };
+    try {
+      agile = await fetchVelocityAgile(request, projectKey, fieldIds);
+    } catch (e) {
+      agile = { velocity: null, reason: `agile API error: ${e.message}` };
+    }
+    if (typeof agile.velocity === 'number') return agile.velocity;
+    let jql = { velocity: null, reason: 'not attempted' };
+    try {
+      jql = await fetchVelocityJql(request, projectKey, fieldIds);
+    } catch (e) {
+      jql = { velocity: null, reason: `JQL fallback error: ${e.message}` };
+    }
+    if (typeof jql.velocity === 'number') return jql.velocity;
+    console.warn(`Sprint Ready: no velocity for ${projectKey}`
+      + ` (agile: ${agile.reason}; jql: ${jql.reason})`);
+    return null;
   } catch (_e) {
     return null;
   }
@@ -368,6 +470,7 @@ module.exports = {
   normalizeIssue,
   normalizeLinks,
   extractAcceptanceCriteria,
+  parseSprintField,
   fetchIssuesByJql,
   fetchBacklog,
   fetchIssueByKey,

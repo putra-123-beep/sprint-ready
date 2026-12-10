@@ -4,7 +4,7 @@
 // tanpa dependensi Forge/@forge/api, tanpa I/O, tanpa Date.now() —
 // tanggal acuan `now` selalu dilewatkan sebagai parameter.
 
-const { tokenize, jaccard, textSimilarity } = require('./text');
+const { tokenize, tokenizeCached, jaccard, textSimilarity } = require('./text');
 const { scoreReadiness, bandFor } = require('./readiness');
 const { suggestEstimate, issueSimilarity, median, daysBetween } = require('./estimate');
 const { findDuplicates } = require('./duplicates');
@@ -17,7 +17,16 @@ const { proposeSprint, velocityFromHistory } = require('./sprint');
 // Dari pasangan duplikat, hanya item yang MUNCUL BELAKANGAN yang ditandai
 // (item pertama dianggap yang asli).
 function assessBacklog(backlog, doneIssues, now, options = {}) {
-  const pairs = findDuplicates(backlog, options);
+  // Satu cache token buat seluruh pemanggilan (lihat tokenizeCached di
+  // text.js): tanpa ini, loop estimasi menokenize teks yang sama sekali
+  // per pasangan target×done (~2,5 detik untuk 500×500). Cache dibuat
+  // di sini kalau pemanggil tidak memberikannya — tetap hidup hanya
+  // selama pemanggilan ini, jadi tidak ada state global.
+  const tokenCache = options.tokenCache || new Map();
+  // Pasangan duplikat dihitung SEKALI. Pemanggil (service) boleh
+  // memberikan pasangan yang sudah dihitung lewat options.pairs supaya
+  // tidak dihitung dua kali — service membutuhkannya juga buat respons.
+  const pairs = options.pairs || findDuplicates(backlog, { ...options, tokenCache });
   const duplicateOf = new Map();
   for (const p of pairs) {
     if (!duplicateOf.has(p.b)) duplicateOf.set(p.b, []);
@@ -34,7 +43,7 @@ function assessBacklog(backlog, doneIssues, now, options = {}) {
     });
     const estimate = (typeof issue.storyPoints === 'number' && issue.storyPoints > 0)
       ? null
-      : suggestEstimate(issue, doneIssues, options);
+      : suggestEstimate(issue, doneIssues, { ...options, tokenCache });
     return {
       key: issue.key,
       issue,
@@ -49,6 +58,7 @@ function assessBacklog(backlog, doneIssues, now, options = {}) {
 
 module.exports = {
   tokenize,
+  tokenizeCached,
   jaccard,
   textSimilarity,
   scoreReadiness,

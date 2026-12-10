@@ -1,6 +1,6 @@
 'use strict';
 
-const { tokenize, jaccard } = require('./text');
+const { tokenizeCached, jaccard } = require('./text');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -21,10 +21,12 @@ function median(numbers) {
 
 // Kemiripan issue target vs issue selesai: teks 60% + komponen 20% + label 20%.
 // Bobot ini transparan dan bisa dijelaskan ke juri/user.
-function issueSimilarity(target, done, weights = { text: 0.6, components: 0.2, labels: 0.2 }) {
+// tokenCache (opsional, dari assessBacklog): teks yang sama tidak
+// di-tokenize ulang tiap pasangan — lihat tokenizeCached di text.js.
+function issueSimilarity(target, done, weights = { text: 0.6, components: 0.2, labels: 0.2 }, tokenCache) {
   const text = jaccard(
-    tokenize(`${target.summary || ''} ${target.description || ''}`),
-    tokenize(`${done.summary || ''} ${done.description || ''}`),
+    tokenizeCached(`${target.summary || ''} ${target.description || ''}`, tokenCache),
+    tokenizeCached(`${done.summary || ''} ${done.description || ''}`, tokenCache),
   );
   const components = jaccard(target.components || [], done.components || []);
   const labels = jaccard(target.labels || [], done.labels || []);
@@ -49,7 +51,7 @@ function suggestEstimate(target, doneIssues, options = {}) {
       && d.created && d.resolved)
     .map((d) => ({
       issue: d,
-      ...issueSimilarity(target, d),
+      ...issueSimilarity(target, d, undefined, options.tokenCache),
       cycleDays: daysBetween(d.created, d.resolved),
     }))
     .filter((c) => c.score >= minSimilarity && c.cycleDays !== null)

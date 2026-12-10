@@ -1,6 +1,6 @@
 'use strict';
 
-const { tokenize, jaccard } = require('./text');
+const { tokenizeCached, jaccard } = require('./text');
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -10,9 +10,11 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // Mengembalikan pasangan (a, b) + similarity + token bersama sebagai bukti.
 function findDuplicates(issues, options = {}) {
   const { threshold = 0.45 } = options;
+  // tokenCache (opsional, dari assessBacklog): tiap teks unik hanya
+  // di-tokenize sekali selama satu pemanggilan assessBacklog.
   const docs = (issues || []).map((it) => ({
     key: it.key,
-    tokens: new Set(tokenize(`${it.summary || ''} ${it.description || ''}`)),
+    tokens: new Set(tokenizeCached(`${it.summary || ''} ${it.description || ''}`, options.tokenCache)),
   }));
   const pairs = [];
   for (let i = 0; i < docs.length; i++) {

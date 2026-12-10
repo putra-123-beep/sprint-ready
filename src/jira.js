@@ -10,6 +10,15 @@
 
 const MAX_ISSUES = 500;
 const PAGE_SIZE = 100;
+// Riwayat selesai yang diambil buat bukti estimasi: cukup 100 issue Done
+// terbaru (ORDER BY resolved DESC). Estimasi hanya butuh maksimal 3 bukti
+// paling mirip per item, dan bukti paling relevan hampir selalu ada di
+// pekerjaan terbaru proyek yang sama — mengambil 500 Done berarti 5
+// halaman request + 5x kandidat kemiripan yang harus dihitung, tanpa
+// menambah bukti yang menang. Kalau satu-satunya issue mirip ternyata
+// lebih tua dari 100 Done terbaru, estimasi jatuh ke 'estimate manually'
+// (gagal aman — tidak mengarang angka). Backlog tetap sampai 500.
+const MAX_DONE_ISSUES = 100;
 
 // ---- ADF (Atlassian Document Format) -> teks biasa -----------------------
 // Deskripsi issue Jira disimpan sebagai dokumen ADF, bukan string polos.
@@ -216,7 +225,7 @@ function normalizeIssue(raw, fieldIds) {
 
 // ---- Pencarian issue ------------------------------------------------------
 
-async function fetchIssuesByJql(request, jql, fieldIds) {
+async function fetchIssuesByJql(request, jql, fieldIds, maxItems = MAX_ISSUES) {
   const all = [];
   let nextPageToken;
   do {
@@ -229,19 +238,21 @@ async function fetchIssuesByJql(request, jql, fieldIds) {
     const page = await request('POST', '/rest/api/3/search/jql', body);
     for (const raw of page.issues || []) all.push(normalizeIssue(raw, fieldIds));
     nextPageToken = page.isLast ? null : page.nextPageToken;
-  } while (nextPageToken && all.length < MAX_ISSUES);
+  } while (nextPageToken && all.length < maxItems);
   return all;
 }
 
-// Backlog = semua issue proyek yang belum Done (urut rank), done = issue Done
-// (maks 100, terbaru dulu) buat bukti estimasi dari riwayat.
+// Backlog = semua issue proyek yang belum Done (urut rank, maks 500),
+// done = issue Done (maks 100, terbaru dulu) buat bukti estimasi
+// dari riwayat (lihat MAX_DONE_ISSUES di atas).
 async function fetchBacklog(request, projectKey) {
   const fieldIds = await discoverFields(request);
   const [backlog, done] = await Promise.all([
     fetchIssuesByJql(request,
       `project = ${projectKey} AND statusCategory != Done ORDER BY rank ASC`, fieldIds),
     fetchIssuesByJql(request,
-      `project = ${projectKey} AND statusCategory = Done ORDER BY resolved DESC`, fieldIds),
+      `project = ${projectKey} AND statusCategory = Done ORDER BY resolved DESC`, fieldIds,
+      MAX_DONE_ISSUES),
   ]);
   return { backlog, done, fieldIds };
 }

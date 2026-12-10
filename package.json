@@ -6,7 +6,7 @@
   "private": true,
   "license": "MIT",
   "scripts": {
-    "test": "node --test test/engine.test.js test/handlers.test.js test/backend.test.js test/route.test.js test/rovo-compact.test.js test/story-points.test.js test/duplicates-sanity.test.js test/story-points-live.test.js"
+    "test": "node --test test/engine.test.js test/handlers.test.js test/backend.test.js test/route.test.js test/rovo-compact.test.js test/story-points.test.js test/duplicates-sanity.test.js test/story-points-live.test.js test/perf.test.js"
   },
   "dependencies": {
     "@forge/api": "^8.6.0",

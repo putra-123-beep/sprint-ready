@@ -66,15 +66,26 @@ function storyPointsRank(f) {
 async function discoverFields(request) {
   const fields = await request('GET', '/rest/api/3/field');
   const list = fields || [];
-  let storyPoints = null;
-  let bestRank = Infinity;
+  // SEMUA kandidat story point, diurutkan dari peringkat terbaik —
+  // BUKAN hanya satu id terbaik. Daftar field bersifat site-wide (demo
+  // site punya 25 proyek), jadi bisa ada dua field mirip story point dan
+  // yang terisi di issue belum tentu peringkat terbaik: di live site,
+  // 'Story point estimate' (rank 0) ternyata KOSONG di issue PLAT,
+  // sementara 'Story Points' (rank 2) yang berisi nilai 3. Kode lama
+  // hanya meminta + membaca id terbaik -> storyPoints null di semua 500
+  // item -> panel PLAT-33255 tetap 35/100 dan sprint plan men-defer
+  // semua item (bug E2E ronde 4). Karena itu search meminta SEMUA
+  // kandidat dan normalizeIssue membaca nilai non-null pertama (lihat
+  // storyPointsValue di bawah). `storyPoints` (id terbaik) tetap ada
+  // buat kompatibilitas + sebagai target tulis applyEstimate.
+  const ranked = [];
   for (const f of list) {
     const rank = storyPointsRank(f);
-    if (rank >= 0 && rank < bestRank) {
-      bestRank = rank;
-      storyPoints = f;
-    }
+    if (rank >= 0) ranked.push({ rank, id: f.id });
   }
+  ranked.sort((a, b) => a.rank - b.rank);
+  const candidates = ranked.map((r) => r.id);
+  const storyPoints = candidates[0] || null;
   if (!storyPoints) {
     // Diagnostik: kalau field tidak ketemu, catat di Forge logs supaya
     // ronde debug berikutnya tidak menebak-nebak nama field di site ini.
@@ -89,16 +100,27 @@ async function discoverFields(request) {
   const acceptanceCriteria = list
     .find((f) => /acceptance criteria/i.test(f.name || ''));
   return {
-    storyPoints: storyPoints ? storyPoints.id : null,
+    storyPoints,
+    storyPointCandidates: candidates,
     acceptanceCriteria: acceptanceCriteria ? acceptanceCriteria.id : null,
   };
+}
+
+// Daftar id kandidat story point (berperingkat) dari hasil discovery.
+// Menerima juga bentuk lama { storyPoints } tanpa storyPointCandidates
+// (dipakai test lama / pemanggil lain) supaya tidak crash.
+function storyPointCandidateIds(fieldIds) {
+  if (Array.isArray(fieldIds.storyPointCandidates)) return fieldIds.storyPointCandidates;
+  return fieldIds.storyPoints ? [fieldIds.storyPoints] : [];
 }
 
 // Daftar field yang diminta di setiap pencarian issue.
 function issueFields(fieldIds) {
   const fields = ['summary', 'description', 'status', 'components', 'labels',
     'issuelinks', 'created', 'updated', 'resolutiondate'];
-  if (fieldIds.storyPoints) fields.push(fieldIds.storyPoints);
+  for (const id of storyPointCandidateIds(fieldIds)) {
+    if (!fields.includes(id)) fields.push(id);
+  }
   if (fieldIds.acceptanceCriteria) fields.push(fieldIds.acceptanceCriteria);
   return fields;
 }
@@ -150,23 +172,38 @@ function extractAcceptanceCriteria(fields, fieldIds) {
   return null;
 }
 
+// Nilai story point dari satu nilai mentah: angka langsung, atau string
+// numerik ("3") — ada site/respons yang mengembalikannya sebagai string.
+// String kosong atau bukan angka tetap null (jangan menebak 0).
+function toStoryPoints(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    return Number(value);
+  }
+  return null;
+}
+
+// Baca nilai story point dari kandidat pertama yang berisi angka.
+// (Lihat discoverFields: kandidat diurutkan dari peringkat terbaik,
+// dan yang terisi di issue belum tentu peringkat terbaik.)
+function storyPointsValue(fields, fieldIds) {
+  for (const id of storyPointCandidateIds(fieldIds)) {
+    const v = toStoryPoints(fields[id]);
+    if (v !== null) return v;
+  }
+  return null;
+}
+
 function normalizeIssue(raw, fieldIds) {
   const fields = raw.fields || {};
   const statusCategory = fields.status && fields.status.statusCategory
     ? fields.status.statusCategory.key : null;
-  // Nilai story point: angka langsung, atau string numerik ("3") — ada
-  // site/respons yang mengembalikannya sebagai string. String kosong
-  // atau bukan angka tetap null (jangan menebak 0).
-  const spRaw = fieldIds.storyPoints ? fields[fieldIds.storyPoints] : undefined;
-  const spNum = typeof spRaw === 'number' ? spRaw
-    : (typeof spRaw === 'string' && spRaw.trim() !== '' && Number.isFinite(Number(spRaw))
-      ? Number(spRaw) : null);
   return {
     key: raw.key,
     summary: fields.summary || '',
     description: adfToText(fields.description).trim(),
     status: statusCategory === 'done' ? 'Done' : (fields.status ? fields.status.name : 'To Do'),
-    storyPoints: spNum,
+    storyPoints: storyPointsValue(fields, fieldIds),
     acceptanceCriteria: extractAcceptanceCriteria(fields, fieldIds),
     components: (fields.components || []).map((c) => c.name),
     labels: fields.labels || [],
@@ -236,15 +273,17 @@ async function fetchVelocity(request, projectKey) {
     const closed = (sprints.values || []).slice(-3);
     const totals = [];
     for (const sprint of closed) {
+      const spFields = storyPointCandidateIds(fieldIds)
+        .map((id) => encodeURIComponent(id)).join(',');
       const page = await request('GET',
         `/rest/agile/1.0/sprint/${sprint.id}/issue`
-        + `?fields=status,${encodeURIComponent(fieldIds.storyPoints)}&maxResults=100`);
+        + `?fields=status${spFields ? `,${spFields}` : ''}&maxResults=100`);
       let sum = 0;
       for (const raw of page.issues || []) {
         const done = raw.fields.status
           && raw.fields.status.statusCategory
           && raw.fields.status.statusCategory.key === 'done';
-        const pts = raw.fields[fieldIds.storyPoints];
+        const pts = storyPointsValue(raw.fields, fieldIds);
         if (done && typeof pts === 'number') sum += pts;
       }
       if (sum > 0) totals.push(sum);

@@ -150,7 +150,11 @@ describe('jira: normalisasi JSON Jira -> engine', () => {
   it('discoverFields: story point + AC ditemukan dari daftar field', async () => {
     const { request } = makeFake();
     const ids = await jira.discoverFields(request);
-    assert.deepEqual(ids, { storyPoints: 'customfield_10016', acceptanceCriteria: 'customfield_10099' });
+    assert.deepEqual(ids, {
+      storyPoints: 'customfield_10016',
+      storyPointCandidates: ['customfield_10016'],
+      acceptanceCriteria: 'customfield_10099',
+    });
   });
 });
 

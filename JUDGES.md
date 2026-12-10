@@ -71,6 +71,7 @@ Nothing is written to Jira until you approve it:
 ## 5. Notes for judges
 
 - Rovo: the agent needs Rovo enabled on the site. On a free site without Rovo, the project page and issue panel work fully — that is the main demo surface, and it is also how the app behaves on a site without Rovo.
+- First-use consent: the first time you use the app, Jira may show "For Sprint Ready to display, you need to grant it access to Atlassian apps on your behalf." with an "Allow access" button. Click it — that is the standard Forge user consent for the app to act on your behalf. After that the page works normally.
 - Resolution: the app counts an issue as completed from its Done status, even if Resolution is still "Unresolved" (common with simplified workflows). Cycle time uses the resolved date when present, otherwise the last-updated date (marked as approximate in the evidence).
 - Performance: the page loads a 500-item backlog in roughly 14 seconds in our test; computation itself is ~0.35 s for 500 backlog + 500 done items.
 - The app stores no personal data outside Jira: it reads Jira data transiently per request, keeps no database, and sends nothing to third parties. See PRIVACY.md.

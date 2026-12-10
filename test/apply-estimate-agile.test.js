@@ -19,7 +19,9 @@
 // diedit lewat board/backlog dan tampilan issue, tapi TIDAK muncul di
 // editmeta (layar edit klasik) — karena itu PUT /issue tidak bisa
 // dipakai untuknya. Cara resmi mengatur estimasi board adalah endpoint
-// Agile PUT /rest/agile/1.0/issue/{key}/estimate {value}.
+// Agile PUT /rest/agile/1.0/issue/{key}/estimation {boardId, value}
+// (ronde 5: path '/estimation' + boardId WAJIB; ronde 4 salah memakai
+// '/estimate' tanpa boardId).
 //
 // Fake di file ini meniru live secara ketat:
 // - field: 10016 'Story point estimate' (rank 0, salinan nyasar 5 di
@@ -33,9 +35,15 @@
 //   tidak ada di editmeta issue itu (meniru error Jira "not on the
 //   appropriate screen");
 // - endpoint estimasi Agile mengatur field estimasi board (10031).
+//   KETAT seperti API asli (ronde 5): path-nya '/estimation' (BUKAN
+//   '/estimate') dan body HARUS memuat boardId — tanpa boardId fake
+//   melempar, seperti Jira ("boardId param is required").
 //
 // Skenario utama file ini GAGAL di kode 98105da (throw "not editable",
 // tanpa tulisan apa pun) dan LOLOS sesudah perbaikan.
+// Skenario path/boardId GAGAL di kode cb3be66 (PUT ke '/estimate'
+// tanpa boardId — fake tidak mengenali path itu -> "unexpected
+// request") dan LOLOS sesudah ronde 5.
 // Jalankan: npm test   (node --test test/)
 
 const { describe, it } = require('node:test');
@@ -120,6 +128,10 @@ function makeAgileFake({
   boardIdByProject = { SRD: 179 },
   // Kalau true, endpoint board/config Agile melempar (kasus live 13:25).
   boardApiFails = false,
+  // Kalau true, HANYA GET board configuration yang melempar — daftar
+  // board tetap jalan, jadi boardId masih bisa ditentukan (ronde 5:
+  // ini skenario live yang sebenarnya; boardApiFails mematikan keduanya).
+  boardConfigFails = false,
   // Kalau true, endpoint estimasi Agile melempar (Agile API tidak tersedia).
   estimateEndpointFails = false,
 } = {}) {
@@ -143,7 +155,7 @@ function makeAgileFake({
       return id ? { values: [{ id, name: `${key} board` }] } : { values: [] };
     }
     if (method === 'GET' && /^\/rest\/agile\/1.0\/board\/\d+\/configuration/.test(path)) {
-      if (boardApiFails) throw new Error('agile board config failed (404)');
+      if (boardApiFails || boardConfigFails) throw new Error('agile board config failed (404)');
       const id = Number(path.match(/\/board\/(\d+)\/configuration/)[1]);
       if (boardEstimation === 'time') return { estimation: { type: 'time' } };
       if (!boardEstimation) return {};
@@ -204,11 +216,16 @@ function makeAgileFake({
       if (found && body && body.fields) Object.assign(found.fields, body.fields);
       return null;
     }
-    if (method === 'PUT' && /^\/rest\/agile\/1.0\/issue\/[^/]+\/estimate$/.test(path)) {
+    if (method === 'PUT' && /^\/rest\/agile\/1.0\/issue\/[^/]+\/estimation$/.test(path)) {
       if (estimateEndpointFails) throw new Error('agile estimate failed (404)');
       const key = decodeURIComponent(path.split('/rest/agile/1.0/issue/')[1].split('/')[0]);
       const found = store.get(key);
       if (!found) throw new Error(`issue ${key} not found`);
+      // KETAT seperti Jira asli (ronde 5): boardId WAJIB — tanpanya
+      // endpoint tidak tahu field mana yang di-update.
+      if (!body || body.boardId == null) {
+        throw new Error('Agile estimate requires boardId');
+      }
       // Endpoint estimasi Agile mengatur field estimasi yang dikonfigurasi
       // board (10031 di fake ini), apa pun layar editnya.
       found.fields[boardEstimation] = body.value;
@@ -221,7 +238,7 @@ function makeAgileFake({
 
 const putCalls = (calls) => calls.filter((c) => c.method === 'PUT');
 const agileEstimateCalls = (calls) => calls.filter(
-  (c) => c.method === 'PUT' && /\/estimate$/.test(c.path));
+  (c) => c.method === 'PUT' && /\/estimation$/.test(c.path));
 
 describe('Approve saat field board tidak ada di editmeta (bug live SRD-7, ronde 4)', () => {
   it('baca SRD-7 null (75/100) meski salinan nyasar 5 ada di field rank 0', async () => {
@@ -249,9 +266,12 @@ describe('Approve saat field board tidak ada di editmeta (bug live SRD-7, ronde 
       issueKey: 'SRD-7', points: 5, fieldId: BOARD, cleared: [STRAY],
     });
     // Tepat SATU panggilan estimasi Agile, ke field board — bukan PUT /issue.
+    // Ronde 5: path '/estimation' + boardId 179 WAJIB di body.
+    // Kode cb3be66: PUT '/estimate' tanpa boardId -> fake melempar
+    // "unexpected request" -> GAGAL.
     assert.equal(agileEstimateCalls(fake.calls).length, 1);
-    assert.equal(agileEstimateCalls(fake.calls)[0].path, '/rest/agile/1.0/issue/SRD-7/estimate');
-    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { value: 5 });
+    assert.equal(agileEstimateCalls(fake.calls)[0].path, '/rest/agile/1.0/issue/SRD-7/estimation');
+    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { boardId: 179, value: 5 });
     // TIDAK ADA PUT /issue yang menyentuh 10031 atau 10026 (nama sama!).
     for (const put of putCalls(fake.calls).filter((c) => c.path.startsWith('/rest/api/3/issue/'))) {
       assert.ok(!('customfield_10031' in (put.body.fields || {})),
@@ -271,14 +291,48 @@ describe('Approve saat field board tidak ada di editmeta (bug live SRD-7, ronde 
   it('board config gagal (kasus live) -> fallback tipe proyek -> tetap via Agile', async () => {
     const fake = makeAgileFake({
       editableByKey: { 'SRD-7': ['summary', STRAY] },
-      boardApiFails: true,
+      // Ronde 5: yang gagal di live HANYA config — daftar board tetap
+      // jalan, jadi boardId (179) masih bisa ditentukan untuk endpoint
+      // estimasi. boardApiFails (keduanya mati) ada di tes berikutnya.
+      boardConfigFails: true,
     });
     const applied = await service.applyEstimate(fake.request, 'SRD-7', 5);
     assert.deepEqual(applied, {
       issueKey: 'SRD-7', points: 5, fieldId: BOARD, cleared: [STRAY],
     });
     assert.equal(agileEstimateCalls(fake.calls).length, 1);
+    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { boardId: 179, value: 5 });
     assert.equal(fake.store.get('SRD-7').fields[BOARD], 5);
+  });
+
+  it('daftar board JUGA gagal -> boardId tidak bisa ditentukan -> error jelas, tanpa sukses palsu', async () => {
+    const fake = makeAgileFake({
+      editableByKey: { 'SRD-7': ['summary', STRAY] },
+      boardApiFails: true, // daftar board + config sama-sama mati
+    });
+    await assert.rejects(
+      service.applyEstimate(fake.request, 'SRD-7', 5),
+      /not editable|no Agile board/i,
+    );
+    // Tidak ada yang tertulis: board tetap kosong, salinan nyasar utuh.
+    assert.equal(fake.store.get('SRD-7').fields[BOARD], null);
+    assert.equal(fake.store.get('SRD-7').fields[STRAY], 5);
+    // TIDAK ADA panggilan estimasi Agile (tanpa boardId tidak boleh coba).
+    assert.equal(agileEstimateCalls(fake.calls).length, 0);
+  });
+
+  it('setIssueEstimation tanpa boardId -> throw SEBELUM request apa pun', async () => {
+    const neverCalled = async () => { throw new Error('request must not be called'); };
+    // Kode cb3be66 (tanpa param boardId) akan memanggil request dan
+    // melempar 'request must not be called' -> regex /boardId/ GAGAL.
+    await assert.rejects(
+      jira.setIssueEstimation(neverCalled, 'SRD-7', 5, null),
+      /boardId is required/i,
+    );
+    await assert.rejects(
+      jira.setIssueEstimation(neverCalled, 'SRD-7', 5, undefined),
+      /boardId is required/i,
+    );
   });
 
   it('field board ADA di editmeta -> jalur PUT biasa, TANPA panggilan Agile', async () => {

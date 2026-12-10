@@ -696,8 +696,21 @@ async function fetchIssueRaw(request, issueKey, fieldIds) {
     + `?fields=${issueFields(fieldIds).join(',')}`);
 }
 
+// Board Agile pertama sebuah proyek (id-nya saja) — dipakai
+// applyEstimate untuk memanggil endpoint estimasi, yang MEWAJIBKAN
+// boardId. Board yang dipakai adalah boards[0] dari daftar yang sama
+// seperti yang dibaca resolveBoardEstimationField, jadi ini board yang
+// sama yang menentukan field estimasi. Mengembalikan null kalau tidak
+// ada board (pemanggil harus gagal dengan error jelas, bukan menebak).
+async function fetchFirstBoardId(request, projectKey) {
+  const boards = await request('GET',
+    `/rest/agile/1.0/board?projectKeyOrId=${encodeURIComponent(projectKey)}&maxResults=5`);
+  const board = (boards && boards.values || [])[0];
+  return board && board.id != null ? board.id : null;
+}
+
 // Set estimasi board sebuah issue lewat Agile API
-// (PUT /rest/agile/1.0/issue/{key}/estimate, body {value}).
+// (PUT /rest/agile/1.0/issue/{key}/estimation, body {boardId, value}).
 //
 // Ini cara RESMI mengatur estimasi yang dibaca board — dan satu-satunya
 // jalan saat field story point board tidak ada di layar edit issue
@@ -711,10 +724,30 @@ async function fetchIssueRaw(request, issueKey, fieldIds) {
 // verifyEstimateWriteAndCleanup) karena endpoint ini tidak mengembalikan
 // nilai yang ditulis. Melempar kalau endpoint gagal (mis. Agile API
 // tidak tersedia) — pemanggil yang memutuskan apa yang terjadi sesudahnya.
-async function setIssueEstimation(request, issueKey, points) {
+//
+// DUA KOREKSI ronde 5 (10 Des 2026) terhadap implementasi ronde 4:
+//  1. PATH: yang benar '/estimation', BUKAN '/estimate'. Ronde 4 memakai
+//     '/estimate' — path itu TIDAK ADA di Jira Software Cloud REST API
+//     (bukti: spec resmi — operasi "Estimate issue for board" adalah
+//     PUT /rest/agile/1.0/issue/{issueIdOrKey}/estimation; GET-nya
+//     /estimation?boardId= juga). Selama ini kesalahannya tertutup
+//     401 dari scope (auth dicek sebelum routing), jadi setelah scope
+//     diperbaiki pun path lama akan 404.
+//  2. boardId WAJIB di body ("boardId param is required. This param
+//     determines which field will be updated on a issue" — docs resmi).
+//     Tanpa boardId, Jira tidak tahu field mana yang di-update.
+//     `value` berupa number untuk story points.
+// Scope yang dibutuhkan: write:issue:jira-software ("Rank and estimate
+// issues") — lihat manifest.yml. Tanpa scope ini endpoint menolak
+// dengan 401 "Authentication Required" (Forge logs 13:37 WIB).
+async function setIssueEstimation(request, issueKey, points, boardId) {
+  if (boardId == null) {
+    throw new Error(`Agile estimate for ${issueKey}: boardId is required`
+      + ' — the estimation endpoint needs a board to know which field to update');
+  }
   await request('PUT',
-    `/rest/agile/1.0/issue/${encodeURIComponent(issueKey)}/estimate`,
-    { value: points });
+    `/rest/agile/1.0/issue/${encodeURIComponent(issueKey)}/estimation`,
+    { boardId, value: points });
 }
 
 // Verifikasi tulis estimasi + bersihkan salinan nyasar — dipakai KEDUA
@@ -778,7 +811,10 @@ async function verifyEstimateWriteAndCleanup(request, key, fieldIds, candidates,
 //        di Jira Cloud untuk field Story Points proyek company-managed —
 //        field-nya bisa diedit lewat board/backlog dan tampilan issue,
 //        tapi tidak muncul di editmeta, jadi PUT /issue tidak bisa
-//        dipakai. Kalau endpoint ini gagal, lempar error yang jelas.
+//        dipakai. Endpoint ini MEWAJIBKAN boardId di body (ronde 5),
+//        jadi board proyek dicari dulu; kalau tidak ada board, gagal
+//        dengan error jelas (bukan sukses palsu). Kalau endpoint ini
+//        gagal, lempar error yang jelas.
 //  4. VERIFIKASI (kedua jalur): baca ulang issue, pastikan field target
 //     berisi angka yang sama. Kalau tidak -> error (jangan laporkan
 //     sukses palsu seperti bug lama, yang PUT-nya sukses tapi board
@@ -817,14 +853,29 @@ async function applyEstimate(request, issueKey, points) {
       // Field board tidak ada di layar edit issue ini — tulis lewat
       // endpoint estimasi Agile (lihat setIssueEstimation), lalu
       // verifikasi. Bukan menulis ke field lain: endpoint ini mengatur
-      // estimasi board itu sendiri.
+      // estimasi board itu sendiri. boardId WAJIB di body endpoint
+      // (ronde 5): ambil board pertama proyek ini — board yang sama
+      // yang dipakai aturan (board) saat resolve field.
       console.info(`Sprint Ready: ${key} estimate field ${authoritative}`
         + ' not on edit screen — writing via Agile estimate endpoint');
+      let boardId = null;
       try {
-        await setIssueEstimation(request, key, points);
+        boardId = await fetchFirstBoardId(request, projectKeyOfIssueKey(key));
+      } catch (e) {
+        console.warn(`Sprint Ready: Agile board lookup failed for ${key}`
+          + ` (${e.message}) — cannot determine boardId for estimation`);
+      }
+      if (boardId == null) {
+        throw new Error(
+          `Cannot set an estimate on ${key}: field ${authoritative}`
+          + ' is not editable and no Agile board was found for its project',
+        );
+      }
+      try {
+        await setIssueEstimation(request, key, points, boardId);
       } catch (e) {
         console.warn(`Sprint Ready: Agile estimate endpoint failed for ${key}`
-          + ` (field ${authoritative}): ${e.message}`);
+          + ` (field ${authoritative}, board ${boardId}): ${e.message}`);
         throw new Error(
           `Cannot set an estimate on ${key}: field ${authoritative}`
           + ' is not editable and the board estimation update failed',
@@ -833,7 +884,7 @@ async function applyEstimate(request, issueKey, points) {
       const cleared = await verifyEstimateWriteAndCleanup(
         request, key, fieldIds, candidates, authoritative, points);
       console.info(`Sprint Ready: estimate ${points} applied on ${key}`
-        + ` via Agile estimate endpoint (field ${authoritative})`);
+        + ` via Agile estimate endpoint (field ${authoritative}, board ${boardId})`);
       return { issueKey: key, points, fieldId: authoritative, cleared };
     }
   } else {
@@ -930,6 +981,7 @@ module.exports = {
   fetchBacklog,
   fetchIssueByKey,
   fetchVelocity,
+  fetchFirstBoardId,
   setIssueEstimation,
   applyEstimate,
   addIssuesToSprint,

@@ -163,6 +163,28 @@ permissions:
   scopes:
     - read:jira-work
     - write:jira-work
+    # Ronde 5 (10 Des 2026): Jira Software REST API TIDAK mendukung
+    # classic scopes — semua endpoint /rest/agile/1.0/* menolak token
+    # yang hanya punya read/write:jira-work dengan 401 "Authentication
+    # Required" (lihat Forge logs 13:37 WIB). Scope granular di bawah ini
+    # WAJIB, masing-masing dipetakan dari dokumentasi resmi Atlassian
+    # (developer.atlassian.com — "Jira Software doesn't support classic
+    # scopes. Use granular scopes instead."):
+    # - read:board-scope:jira-software — Get all boards
+    # - read:board-scope.admin:jira-software — Get board configuration
+    # - read:project:jira — dibutuhkan bersama kedua endpoint board di atas
+    # - read:sprint:jira-software — Get all sprints, Get issues for sprint
+    # - write:sprint:jira-software — Create sprint, Move issues to sprint
+    # - write:issue:jira-software — Update issue estimation ("Rank and
+    #   estimate issues": update issue estimates)
+    # Setelah menambah scope: deploy ulang + `forge install --upgrade`
+    # di setiap site (scope baru TIDAK berlaku sebelum upgrade).
+    - read:board-scope:jira-software
+    - read:board-scope.admin:jira-software
+    - read:project:jira
+    - read:sprint:jira-software
+    - write:sprint:jira-software
+    - write:issue:jira-software
 app:
   runtime:
     name: nodejs24.x

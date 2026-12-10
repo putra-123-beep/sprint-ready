@@ -185,6 +185,13 @@ permissions:
     - read:sprint:jira-software
     - write:sprint:jira-software
     - write:issue:jira-software
+    # Ronde 6 (10 Des 2026): endpoint estimasi butuh scope ini JUGA.
+    # OpenAPI spec resmi (estimateIssueForBoard) mencantumkan security:
+    # ["write:issue:jira-software", "read:issue-details:jira"] — token
+    # HANYA diterbitkan kalau app punya KEDUA scope. Tanpa scope ini
+    # Forge runtime menolak token ("Authentication Required") padahal
+    # board config GET (yang hanya butuh read scope) jalan normal.
+    - read:issue-details:jira
 app:
   runtime:
     name: nodejs24.x

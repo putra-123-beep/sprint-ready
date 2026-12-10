@@ -35,15 +35,22 @@
 //   tidak ada di editmeta issue itu (meniru error Jira "not on the
 //   appropriate screen");
 // - endpoint estimasi Agile mengatur field estimasi board (10031).
-//   KETAT seperti API asli (ronde 5): path-nya '/estimation' (BUKAN
-//   '/estimate') dan body HARUS memuat boardId — tanpa boardId fake
-//   melempar, seperti Jira ("boardId param is required").
+//   KETAT seperti API asli (ronde 5 + 6, dari OpenAPI spec resmi
+//   swagger.v3.json, operasi estimateIssueForBoard): path '/estimation';
+//   boardId adalah QUERY PARAMETER (?boardId=179) — BUKAN field body
+//   (ronde 5 salah menaruhnya di body; tanpa boardId di query Jira
+//   menjawab 400); body HANYA {value} dan value berupa STRING ("5",
+//   bukan number 5 — tanpa itu Jira menjawab 400 "value was in wrong
+//   format"); respons 200 {fieldId, value}.
 //
 // Skenario utama file ini GAGAL di kode 98105da (throw "not editable",
 // tanpa tulisan apa pun) dan LOLOS sesudah perbaikan.
 // Skenario path/boardId GAGAL di kode cb3be66 (PUT ke '/estimate'
 // tanpa boardId — fake tidak mengenali path itu -> "unexpected
 // request") dan LOLOS sesudah ronde 5.
+// Skenario boardId-query + value-string GAGAL di kode ee9b15f (boardId
+// di body, value number — fake melempar "requires boardId query
+// parameter" / "requires string value") dan LOLOS sesudah ronde 6.
 // Jalankan: npm test   (node --test test/)
 
 const { describe, it } = require('node:test');
@@ -216,20 +223,29 @@ function makeAgileFake({
       if (found && body && body.fields) Object.assign(found.fields, body.fields);
       return null;
     }
-    if (method === 'PUT' && /^\/rest\/agile\/1.0\/issue\/[^/]+\/estimation$/.test(path)) {
+    if (method === 'PUT' && /^\/rest\/agile\/1.0\/issue\/[^/]+\/estimation(\?.*)?$/.test(path)) {
       if (estimateEndpointFails) throw new Error('agile estimate failed (404)');
       const key = decodeURIComponent(path.split('/rest/agile/1.0/issue/')[1].split('/')[0]);
       const found = store.get(key);
       if (!found) throw new Error(`issue ${key} not found`);
-      // KETAT seperti Jira asli (ronde 5): boardId WAJIB — tanpanya
-      // endpoint tidak tahu field mana yang di-update.
-      if (!body || body.boardId == null) {
-        throw new Error('Agile estimate requires boardId');
+      // KETAT seperti Jira asli (OpenAPI spec estimateIssueForBoard,
+      // ronde 6): boardId adalah QUERY PARAMETER — tanpanya Jira
+      // menjawab 400 ("boardId was not provided").
+      const boardIdMatch = path.match(/[?&]boardId=([^&]*)/);
+      if (!boardIdMatch) {
+        throw new Error('Agile estimate requires boardId query parameter');
+      }
+      // Body HANYA {value} dan value berupa STRING — number ditolak
+      // Jira dengan 400 ("value was in wrong format").
+      if (!body || typeof body.value !== 'string' || body.value.trim() === ''
+        || !Number.isFinite(Number(body.value))) {
+        throw new Error('Agile estimate requires string value');
       }
       // Endpoint estimasi Agile mengatur field estimasi yang dikonfigurasi
-      // board (10031 di fake ini), apa pun layar editnya.
-      found.fields[boardEstimation] = body.value;
-      return null; // 204 No Content
+      // board (10031 di fake ini), apa pun layar editnya. Jira menyimpan
+      // nilai sebagai number dan mengembalikan 200 {fieldId, value}.
+      found.fields[boardEstimation] = Number(body.value);
+      return { fieldId: boardEstimation, value: body.value };
     }
     throw new Error(`unexpected request ${method} ${path}`);
   };
@@ -238,7 +254,7 @@ function makeAgileFake({
 
 const putCalls = (calls) => calls.filter((c) => c.method === 'PUT');
 const agileEstimateCalls = (calls) => calls.filter(
-  (c) => c.method === 'PUT' && /\/estimation$/.test(c.path));
+  (c) => c.method === 'PUT' && /\/estimation(\?|$)/.test(c.path));
 
 describe('Approve saat field board tidak ada di editmeta (bug live SRD-7, ronde 4)', () => {
   it('baca SRD-7 null (75/100) meski salinan nyasar 5 ada di field rank 0', async () => {
@@ -266,12 +282,13 @@ describe('Approve saat field board tidak ada di editmeta (bug live SRD-7, ronde 
       issueKey: 'SRD-7', points: 5, fieldId: BOARD, cleared: [STRAY],
     });
     // Tepat SATU panggilan estimasi Agile, ke field board — bukan PUT /issue.
-    // Ronde 5: path '/estimation' + boardId 179 WAJIB di body.
-    // Kode cb3be66: PUT '/estimate' tanpa boardId -> fake melempar
-    // "unexpected request" -> GAGAL.
+    // Ronde 6 (OpenAPI spec estimateIssueForBoard): boardId di QUERY
+    // (?boardId=179), body HANYA {value: '5'} STRING. Kode ee9b15f
+    // mengirim boardId di body + value number 5 -> fake melempar
+    // ("requires boardId query parameter" / "requires string value") -> GAGAL.
     assert.equal(agileEstimateCalls(fake.calls).length, 1);
-    assert.equal(agileEstimateCalls(fake.calls)[0].path, '/rest/agile/1.0/issue/SRD-7/estimation');
-    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { boardId: 179, value: 5 });
+    assert.equal(agileEstimateCalls(fake.calls)[0].path, '/rest/agile/1.0/issue/SRD-7/estimation?boardId=179');
+    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { value: '5' });
     // TIDAK ADA PUT /issue yang menyentuh 10031 atau 10026 (nama sama!).
     for (const put of putCalls(fake.calls).filter((c) => c.path.startsWith('/rest/api/3/issue/'))) {
       assert.ok(!('customfield_10031' in (put.body.fields || {})),
@@ -301,7 +318,7 @@ describe('Approve saat field board tidak ada di editmeta (bug live SRD-7, ronde 
       issueKey: 'SRD-7', points: 5, fieldId: BOARD, cleared: [STRAY],
     });
     assert.equal(agileEstimateCalls(fake.calls).length, 1);
-    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { boardId: 179, value: 5 });
+    assert.deepEqual(agileEstimateCalls(fake.calls)[0].body, { value: '5' });
     assert.equal(fake.store.get('SRD-7').fields[BOARD], 5);
   });
 

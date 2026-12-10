@@ -44,11 +44,23 @@
 //   - write:issue:jira-software — Update issue estimation
 //     (PUT /rest/agile/1.0/issue/{issueIdOrKey}/estimation)
 //     ("Rank and estimate issues": update issue estimates)
+//   - read:issue-details:jira — WAJIB BERSAMA write:issue:jira-software
+//     untuk endpoint estimasi di atas. OpenAPI spec resmi
+//     (swagger.v3.json, operasi estimateIssueForBoard) mencantumkan
+//     security: ["write:issue:jira-software", "read:issue-details:jira"]
+//     — token HANYA diterbitkan kalau app punya KEDUA scope itu.
+//     Ronde 6 (10 Des 2026): manifest ee9b15f tidak punya scope kedua
+//     ini, sehingga Forge runtime menolak mengeluarkan token dan
+//     requestJira melempar "Authentication Required" — padahal board
+//     config GET (yang hanya butuh read scope) jalan normal. Bukti di
+//     Forge logs 13:50 WIB.
 //
 // Tes ini GAGAL di manifest cb3be66 (hanya classic scopes) dan LOLOS
-// sesudah ronde 5. Parser YAML di sini sengaja sederhana (bukan lib
-// eksternal): blok `scopes:` di manifest hanya berisi daftar `- scope`
-// + komentar, jadi parser baris sudah cukup.
+// sesudah ronde 5; GAGAL LAGI di manifest ee9b15f (tanpa
+// read:issue-details:jira) dan LOLOS sesudah ronde 6. Parser YAML di
+// sini sengaja sederhana (bukan lib eksternal): blok `scopes:` di
+// manifest hanya berisi daftar `- scope` + komentar, jadi parser baris
+// sudah cukup.
 // Jalankan: npm test   (node --test test/)
 
 const { describe, it } = require('node:test');
@@ -64,6 +76,9 @@ const REQUIRED_GRANULAR_SCOPES = [
   'read:sprint:jira-software',
   'write:sprint:jira-software',
   'write:issue:jira-software',
+  // Ronde 6: endpoint estimasi butuh scope ini JUGA (bersama
+  // write:issue:jira-software) — tanpanya token tidak diterbitkan.
+  'read:issue-details:jira',
 ];
 
 // Classic scopes yang TETAP dibutuhkan panggilan /rest/api/3/*.

@@ -733,21 +733,38 @@ async function fetchFirstBoardId(request, projectKey) {
 //     /estimation?boardId= juga). Selama ini kesalahannya tertutup
 //     401 dari scope (auth dicek sebelum routing), jadi setelah scope
 //     diperbaiki pun path lama akan 404.
-//  2. boardId WAJIB di body ("boardId param is required. This param
+//  2. boardId WAJIB — tapi sebagai QUERY PARAMETER (?boardId=), BUKAN
+//     field body (koreksi ronde 6 dari OpenAPI spec resmi:
+//     boardId "in: query"; "boardId param is required. This param
 //     determines which field will be updated on a issue" — docs resmi).
-//     Tanpa boardId, Jira tidak tahu field mana yang di-update.
-//     `value` berupa number untuk story points.
+//     Tanpa boardId di query, Jira menjawab 400. `value` berupa STRING
+//     untuk story points ("5", bukan number 5 — spec: type string,
+//     contoh "8.0"; number ditolak 400 "value was in wrong format").
 // Scope yang dibutuhkan: write:issue:jira-software ("Rank and estimate
-// issues") — lihat manifest.yml. Tanpa scope ini endpoint menolak
-// dengan 401 "Authentication Required" (Forge logs 13:37 WIB).
+// issues") DAN read:issue-details:jira — OpenAPI spec mencantumkan
+// security ["write:issue:jira-software", "read:issue-details:jira"]
+// untuk endpoint ini; tanpa scope kedua Forge runtime menolak
+// mengeluarkan token (401 "Authentication Required", Forge logs
+// 13:50 WIB) — lihat manifest.yml.
 async function setIssueEstimation(request, issueKey, points, boardId) {
   if (boardId == null) {
     throw new Error(`Agile estimate for ${issueKey}: boardId is required`
       + ' — the estimation endpoint needs a board to know which field to update');
   }
-  await request('PUT',
-    `/rest/agile/1.0/issue/${encodeURIComponent(issueKey)}/estimation`,
-    { boardId, value: points });
+  // Kontrak PERSIS dari OpenAPI spec resmi (estimateIssueForBoard):
+  // boardId di query, body HANYA {value} string. Respons 200
+  // {fieldId, value} memberitahu field mana yang di-update — dicatat
+  // di log sebagai bukti tambahan (selain verifikasi baca ulang di
+  // verifyEstimateWriteAndCleanup).
+  const res = await request('PUT',
+    `/rest/agile/1.0/issue/${encodeURIComponent(issueKey)}/estimation`
+    + `?boardId=${encodeURIComponent(String(boardId))}`,
+    { value: String(points) });
+  if (res && res.fieldId) {
+    console.info(`Sprint Ready: Agile estimate endpoint updated field ${res.fieldId}`
+      + ` on ${issueKey} (value ${res.value})`);
+  }
+  return res;
 }
 
 // Verifikasi tulis estimasi + bersihkan salinan nyasar — dipakai KEDUA

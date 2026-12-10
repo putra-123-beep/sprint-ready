@@ -100,9 +100,13 @@ async function discoverFields(request) {
   // 2026, 12:50 WIB). Target tulis kini ditentukan per issue lewat
   // editmeta (lihat fetchIssueEditMeta + applyEstimate di bawah).
   const ranked = [];
+  const names = {};
   for (const f of list) {
     const rank = storyPointsRank(f);
-    if (rank >= 0) ranked.push({ rank, id: f.id });
+    if (rank >= 0) {
+      ranked.push({ rank, id: f.id });
+      names[f.id] = String(f.name || '').toLowerCase();
+    }
   }
   ranked.sort((a, b) => a.rank - b.rank);
   const candidates = ranked.map((r) => r.id);
@@ -130,6 +134,11 @@ async function discoverFields(request) {
   return {
     storyPoints,
     storyPointCandidates: candidates,
+    // Nama kandidat (huruf kecil) — dipakai resolver otoritatif untuk
+    // mencocokkan field berdasarkan tipe proyek (lihat
+    // resolveAuthoritativeStoryPointField): company-managed membaca
+    // 'Story Points', team-managed membaca 'Story point estimate'.
+    storyPointCandidateNames: names,
     acceptanceCriteria: acceptanceCriteria ? acceptanceCriteria.id : null,
     sprintField: sprintFieldObj ? sprintFieldObj.id : null,
   };
@@ -321,13 +330,15 @@ async function fetchBacklog(request, projectKey) {
       MAX_DONE_ISSUES),
   ]);
   // Baca dari field yang SAMA dengan yang ditulis applyEstimate: field
-  // otoritatif proyek ini dari editmeta (lihat resolveStoryPointField).
-  // Tanpa langkah ini, SRD-7 terbaca storyPoints = 5 dari salinan nyasar
-  // di field rank 0 dan panel mengira estimasi sudah terpasang. Kalau
-  // field tidak bisa ditentukan (editmeta gagal), biarkan pembacaan lama
-  // (kandidat pertama yang berisi angka) — lihat resolveStoryPointField.
-  const fieldId = await resolveProjectStoryPointField(
-    request, backlog.length ? backlog : done, fieldIds);
+  // otoritatif proyek ini — field yang dipakai board (lihat
+  // resolveAuthoritativeStoryPointField). Tanpa langkah ini, SRD-7 terbaca
+  // storyPoints = 5 dari salinan nyasar di field rank 0 dan panel mengira
+  // estimasi sudah terpasang. Kalau field tidak bisa ditentukan, biarkan
+  // pembacaan lama (kandidat pertama yang berisi angka).
+  const fieldId = await resolveAuthoritativeStoryPointField(
+    request, projectKey,
+    fieldIds,
+    (backlog.length ? backlog : done).map((i) => i.key));
   if (fieldId) {
     for (const issue of backlog) applyStoryPointField(issue, fieldId);
     for (const issue of done) applyStoryPointField(issue, fieldId);
@@ -343,7 +354,8 @@ async function fetchIssueByKey(request, issueKey) {
   const issue = normalizeIssue(raw, fieldIds);
   // Sama seperti fetchBacklog: baca dari field otoritatif issue ini,
   // bukan kandidat pertama yang berisi angka.
-  const fieldId = await resolveStoryPointField(request, issueKey, fieldIds);
+  const fieldId = await resolveAuthoritativeStoryPointField(
+    request, projectKeyOfIssueKey(issueKey), fieldIds, [issueKey]);
   if (fieldId) applyStoryPointField(issue, fieldId);
   return { issue, fieldIds };
 }
@@ -545,6 +557,105 @@ async function resolveProjectStoryPointField(request, issues, fieldIds, maxAttem
   return null;
 }
 
+// ---- Field otoritatif: field story point yang dipakai BOARD -------------
+// Bug ronde 3 (10 Des 2026, verifikasi live fix v3.9.0 GAGAL 13:14 WIB):
+// panel SRD-7 tetap "Ready 100/100 / Estimate: 5 pts (already set)" tanpa
+// tombol Approve, padahal field Story Points asli tetap kosong. Fix ronde 2
+// (42f0e47) memilih "kandidat berperingkat terbaik yang ADA di editmeta" —
+// tapi editmeta SRD-7 ternyata memuat KEDUA field ('Story point estimate'
+// rank 0 DAN 'Story Points' rank 2), sehingga rank 0 menang lagi dan
+// salinan nyasar 5 terbaca sebagai estimasi. (Tidak bisa dipastikan dari
+// Forge logs — tidak ada warn editmeta-gagal — jadi aturan baru ini dibuat
+// benar APAPUN isi editmeta: field board tidak lagi ditebak dari editmeta.)
+//
+// Aturan penentuan field otoritatif (baca DAN tulis memakai field yang
+// SAMA), berurutan sampai ketemu:
+//   1. Konfigurasi board (Agile API): estimation.field.fieldId, kalau bisa
+//      diambil dan field-nya salah satu kandidat story point. Ini sumber
+//      paling otoritatif — field yang benar-benar dibaca board.
+//   2. Tipe proyek (GET /rest/api/3/project: simplified true =
+//      team-managed -> 'Story point estimate'; false = company-managed ->
+//      'Story Points'). Konvensi Jira ini menentukan field estimasi board
+//      di semua proyek standar.
+//   3. Editmeta (perilaku ronde 2): kandidat berperingkat terbaik yang
+//      bisa diedit di issue proyek ini.
+//   4. Tidak ketemu -> null; pemanggil memakai pembacaan lama (kandidat
+//      pertama yang berisi angka).
+// Setiap aturan yang gagal (API error / tidak ada yang cocok) jatuh ke
+// aturan berikutnya — satu panggilan API yang gagal tidak boleh
+// menggagalkan seluruh pemuatan halaman. Field yang terpilih dicatat SATU
+// baris console.info supaya verifikasi live berikutnya bisa dibuktikan
+// dari Forge logs (field apa, dari aturan mana).
+
+function projectKeyOfIssueKey(issueKey) {
+  return String(issueKey || '').split('-')[0];
+}
+
+// Info proyek: hanya flag `simplified` yang dipakai. Melempar kalau API
+// gagal — pemanggil (resolveAuthoritativeStoryPointField) menangkapnya.
+async function fetchProjectInfo(request, projectKey) {
+  const project = await request('GET',
+    `/rest/api/3/project/${encodeURIComponent(projectKey)}`);
+  return { simplified: project ? project.simplified === true : false };
+}
+
+// Field estimasi dari konfigurasi board (Agile API), atau null kalau tidak
+// bisa ditentukan: tidak ada board, estimasi berbasis waktu (bukan field),
+// field-nya bukan kandidat story point, atau API gagal (endpoint Agile
+// belum pernah terbukti jalan live di app ini — karena itu best-effort).
+async function resolveBoardEstimationField(request, projectKey, fieldIds) {
+  try {
+    const boards = await request('GET',
+      `/rest/agile/1.0/board?projectKeyOrId=${encodeURIComponent(projectKey)}&maxResults=5`);
+    const board = (boards.values || [])[0];
+    if (!board) return null;
+    const config = await request('GET', `/rest/agile/1.0/board/${board.id}/configuration`);
+    const estimation = config && config.estimation;
+    if (!estimation || estimation.type !== 'field') return null;
+    const fieldId = estimation.field && estimation.field.fieldId;
+    if (!fieldId) return null;
+    if (!storyPointCandidateIds(fieldIds).includes(fieldId)) return null;
+    return fieldId;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Field story point otoritatif untuk satu proyek. issueKeys dipakai hanya
+// untuk fallback editmeta (aturan 3): kunci issue yang editmeta-nya boleh
+// dicoba (maks 3, seperti resolveProjectStoryPointField).
+async function resolveAuthoritativeStoryPointField(request, projectKey, fieldIds, issueKeys = []) {
+  const key = String(projectKey || '').trim().toUpperCase();
+  const boardField = await resolveBoardEstimationField(request, key, fieldIds);
+  if (boardField) {
+    console.info(`Sprint Ready: story point field for ${key}: ${boardField} (board)`);
+    return boardField;
+  }
+  try {
+    const project = await fetchProjectInfo(request, key);
+    const preferred = project.simplified ? 'story point estimate' : 'story points';
+    const names = fieldIds.storyPointCandidateNames || {};
+    const match = storyPointCandidateIds(fieldIds)
+      .find((id) => (names[id] || '') === preferred);
+    if (match) {
+      console.info(`Sprint Ready: story point field for ${key}: ${match} (project-type)`);
+      return match;
+    }
+  } catch (_e) {
+    // Lanjut ke fallback editmeta.
+  }
+  for (const issueKey of (issueKeys || []).slice(0, 3)) {
+    const fieldId = await resolveStoryPointField(request, issueKey, fieldIds);
+    if (fieldId) {
+      console.info(`Sprint Ready: story point field for ${key}: ${fieldId} (editmeta)`);
+      return fieldId;
+    }
+  }
+  console.warn(`Sprint Ready: could not resolve story point field for ${key}`
+    + ' — falling back to first available value');
+  return null;
+}
+
 // Timpa `issue.storyPoints` dengan nilai dari field otoritatif saja.
 // Issue yang field-nya kosong -> storyPoints null, sekalipun kandidat
 // lain berisi angka (salinan nyasar — bukan estimasi yang diakui board).
@@ -570,9 +681,15 @@ async function fetchIssueRaw(request, issueKey, fieldIds) {
 //
 // Langkahnya (sengaja berurutan, bukan satu PUT buta):
 //  1. Discovery: semua kandidat story point site-wide (berperingkat).
-//  2. Editmeta issue ini: target tulis = kandidat berperingkat TERBAIK
-//     yang ADA di editmeta (bisa diedit di issue ini). Kalau tidak ada
-//     satu pun kandidat di editmeta -> error jelas, tanpa PUT.
+//  2. Field otoritatif proyek ini (lihat
+//     resolveAuthoritativeStoryPointField): field yang dipakai board —
+//     dari konfigurasi board, tipe proyek, atau editmeta. Field ini HARUS
+//     bisa diedit di issue ini; kalau tidak, lempar error yang jelas
+//     TANPA menulis ke field lain (menulis ke field lain adalah bug
+//     aslinya: PUT sukses ke field yang tidak dibaca board = sukses
+//     palsu). Kalau field otoritatif tidak bisa ditentukan sama sekali,
+//     jatuh ke kandidat berperingkat terbaik yang ada di editmeta
+//     (perilaku ronde 2) — kalau itu pun tidak ada -> error jelas.
 //  3. PUT nilai ke field target.
 //  4. VERIFIKASI: baca ulang issue, pastikan field target berisi angka
 //     yang sama. Kalau tidak -> error (jangan laporkan sukses palsu
@@ -600,7 +717,21 @@ async function applyEstimate(request, issueKey, points) {
     throw new Error('Story point field not found on this site — cannot set an estimate');
   }
   const editable = await fetchIssueEditMeta(request, key);
-  const target = pickEditableStoryPointField(candidates, editable);
+  const authoritative = await resolveAuthoritativeStoryPointField(
+    request, projectKeyOfIssueKey(key), fieldIds, [key]);
+  let target = null;
+  if (authoritative) {
+    if (!editable.has(authoritative)) {
+      throw new Error(
+        `Cannot set an estimate on ${key}: the story point field used by`
+        + ` this project (${authoritative}) is not editable on this issue`
+        + ' — check the issue edit screen / your permissions',
+      );
+    }
+    target = authoritative;
+  } else {
+    target = pickEditableStoryPointField(candidates, editable);
+  }
   if (!target) {
     throw new Error(
       `No story point field is editable on ${key} — cannot set an estimate`
@@ -703,6 +834,10 @@ module.exports = {
   discoverFields,
   fetchIssueEditMeta,
   fetchIssueRaw,
+  fetchProjectInfo,
+  resolveBoardEstimationField,
+  resolveAuthoritativeStoryPointField,
+  projectKeyOfIssueKey,
   resolveStoryPointField,
   resolveProjectStoryPointField,
   applyStoryPointField,

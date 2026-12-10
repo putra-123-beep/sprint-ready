@@ -196,6 +196,7 @@ describe('jira: normalisasi JSON Jira -> engine', () => {
     assert.deepEqual(ids, {
       storyPoints: 'customfield_10016',
       storyPointCandidates: ['customfield_10016'],
+      storyPointCandidateNames: { customfield_10016: 'story point estimate' },
       acceptanceCriteria: 'customfield_10099',
       sprintField: null,
     });

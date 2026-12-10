@@ -1,38 +1,168 @@
+# Sprint Ready — Rovo agent + panels for sprint planning (Codegeist 2026)
+#
+# From messy backlog to a sprint plan in one click: readiness check per
+# backlog item, story-point suggestions from similar completed work (with
+# evidence), duplicate & stale flags, dependency checks, and a sprint
+# proposal that fits team capacity. Nothing is written to Jira without the
+# user pressing Approve in the UI.
+
 modules:
   rovo:agent:
-    - key: sprint-ready-hello-world-agent
-      name: sprint-ready
-      description: An agent for testing Forge agent functionality
+    - key: sprint-ready
+      name: Sprint Ready
+      description: >
+        Sprint planning copilot for Jira: checks whether backlog items are
+        ready for the next sprint, suggests story points from similar
+        completed work, flags duplicates and stale items, and proposes a
+        sprint plan that fits team capacity.
       prompt: >
-        You are a simple agent that helps Forge developers build their first
-        Rovo agent.
+        You are Sprint Ready, a sprint planning copilot for a Jira software
+        team. Your job is to get a backlog ready for the next sprint.
 
-        You can create Forge logs by using the hello-world-logger action.
+        You have four actions:
+        - get-backlog-readiness: score every backlog item in a project
+          (0-100, five transparent checks) and list duplicates and stale items.
+        - suggest-estimate: suggest story points for one issue from similar
+          completed issues, with the evidence shown.
+        - find-duplicates: duplicate pairs and stale items across a backlog.
+        - propose-sprint: propose a sprint plan from the most-ready items,
+          up to the team capacity.
 
-        If the user hasn't provided a message when they ask you to create a log
-        ask them to provide one.
+        Rules:
+        - Always show the evidence behind a number: which completed issues
+          it came from, their points and cycle time, and the similarity.
+        - If there is no similar completed work, say so plainly and do NOT
+          invent an estimate.
+        - Explain a readiness score by naming the checks that failed.
+        - You never change anything in Jira yourself. Setting an estimate
+          or moving issues into a sprint only happens when the user presses
+          Approve in the Sprint Ready project page or issue panel — point
+          them there when they ask you to apply something.
+        - If the user has not told you which project or issue they mean,
+          ask for the project key (for example SR) or the issue key
+          (for example SR-7) first.
       conversationStarters:
-        - Log a message to Forge logs
+        - Is our backlog ready for the next sprint?
+        - Suggest an estimate for an issue
+        - Find duplicate backlog items
+        - Propose a sprint plan
       actions:
-        - hello-world-logger
+        - get-backlog-readiness
+        - suggest-estimate
+        - find-duplicates
+        - propose-sprint
+      skills:
+        - sprint-ready-estimation-playbook
+  rovo:skill:
+    - key: sprint-ready-estimation-playbook
+      source:
+        dir: skills/estimation-playbook
+      dependencies:
+        tools:
+          - get-backlog-readiness
+          - suggest-estimate
+          - find-duplicates
+          - propose-sprint
   action:
-    - key: hello-world-logger
-      name: Log a message
-      function: messageLogger
+    - key: get-backlog-readiness
+      name: Get backlog readiness
+      function: fn-backlog-readiness
       actionVerb: GET
       description: >
-        When a user asks to log a message, this action logs the message to the
-        Forge logs.
+        Score every backlog item in a Jira project for sprint readiness
+        (0-100 with reasons) and list duplicate pairs and stale items.
       inputs:
-        message:
-          title: Message
+        projectKey:
+          title: Project key
           type: string
           required: true
           description: |
-            "The message that the user has requested be logged to Forge logs"
+            Jira project key, for example SR.
+    - key: suggest-estimate
+      name: Suggest estimate
+      function: fn-suggest-estimate
+      actionVerb: GET
+      description: >
+        Suggest story points for one Jira issue from the most similar
+        completed issues, with evidence (issue keys, points, cycle time).
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: true
+          description: |
+            Jira issue key, for example SR-7.
+    - key: find-duplicates
+      name: Find duplicates
+      function: fn-find-duplicates
+      actionVerb: GET
+      description: >
+        Find duplicate pairs and stale items across a Jira project's backlog.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: |
+            Jira project key, for example SR.
+    - key: propose-sprint
+      name: Propose sprint plan
+      function: fn-propose-sprint
+      actionVerb: GET
+      description: >
+        Propose a sprint plan from the most-ready backlog items, up to the
+        team capacity (explicit, or velocity from past sprints).
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: |
+            Jira project key, for example SR.
+        capacity:
+          title: Capacity in story points
+          type: number
+          required: false
+          description: |
+            Sprint capacity in story points. If omitted, velocity from
+            completed sprints is used.
   function:
-    - key: messageLogger
-      handler: index.messageLogger
+    - key: fn-backlog-readiness
+      handler: actions.getBacklogReadiness
+    - key: fn-suggest-estimate
+      handler: actions.suggestEstimate
+    - key: fn-find-duplicates
+      handler: actions.findDuplicates
+    - key: fn-propose-sprint
+      handler: actions.proposeSprint
+    - key: sprint-ready-resolver
+      handler: resolvers.handler
+  jira:projectPage:
+    - key: sprint-ready-project-page
+      title: Sprint Ready
+      description: Backlog readiness and sprint plan proposal.
+      resource: project-page
+      resolver:
+        function: sprint-ready-resolver
+      render: native
+  jira:issuePanel:
+    - key: sprint-ready-issue-panel
+      title: Sprint Ready
+      description: Readiness and estimate suggestion for this issue.
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: issue-panel
+      resolver:
+        function: sprint-ready-resolver
+      render: native
+resources:
+  - key: project-page
+    path: src/frontend/project-page.jsx
+  - key: issue-panel
+    path: src/frontend/issue-panel.jsx
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
 app:
   runtime:
     name: nodejs24.x

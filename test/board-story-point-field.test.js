@@ -22,8 +22,12 @@
 //      (perilaku ronde 2);
 //   4. kalau tidak, kandidat berperingkat terbaik (perilaku lama).
 // Baca dan tulis memakai field yang SAMA. Kalau field otoritatif tidak
-// bisa diedit di issue ini, applyEstimate melempar error yang jelas —
-// TIDAK menulis ke field lain (itu bug aslinya: sukses palsu).
+// bisa diedit di issue ini, applyEstimate TIDAK menulis ke field lain
+// (itu bug aslinya: sukses palsu) — melainkan mencoba endpoint estimasi
+// Agile (PUT /rest/agile/1.0/issue/{key}/estimate), cara resmi mengatur
+// estimasi board saat field-nya tidak ada di layar edit (kasus live
+// SRD-7 ronde 4, lihat test/apply-estimate-agile.test.js). Kalau
+// endpoint itu pun tidak tersedia, baru melempar error yang jelas.
 // Jalankan: npm test   (node --test test/)
 
 const { describe, it } = require('node:test');
@@ -287,7 +291,14 @@ describe('field otoritatif = field yang dipakai board (bug live SRD-7, ronde 3)'
     assert.equal(backlog.find((i) => i.key === 'SRD-7').storyPoints, 5);
   });
 
-  it('applyEstimate: field otoritatif tidak editable -> throw, TIDAK ada PUT', async () => {
+  it('applyEstimate: field otoritatif tidak editable + endpoint estimasi Agile'
+    + ' tidak tersedia -> throw, TIDAK ada PUT /issue', async () => {
+    // Fake ronde 3 tidak memodelkan endpoint estimasi Agile, jadi
+    // percobaan tulis lewat endpoint itu melempar "unexpected request"
+    // dan applyEstimate melempar error yang jelas. Yang TIDAK BOLEH
+    // terjadi: PUT /rest/api/3/issue ke field lain (bug aslinya) atau
+    // sukses palsu. Di live (endpoint tersedia), kasus ini BERHASIL
+    // lewat endpoint estimasi — lihat test/apply-estimate-agile.test.js.
     const fake = makeBoardFake({
       editableByKey: { 'SRD-7': ['summary', RANK_WRONG] }, // 10026 tidak bisa diedit
     });
@@ -295,7 +306,10 @@ describe('field otoritatif = field yang dipakai board (bug live SRD-7, ronde 3)'
       service.applyEstimate(fake.request, 'SRD-7', 5),
       /cannot set|not editable/i,
     );
-    // Kode ronde 2: menulis ke 10016 tanpa protes -> GAGAL (ada PUT).
-    assert.equal(putCalls(fake.calls).length, 0);
+    // Kode ronde 2: menulis ke 10016 tanpa protes -> GAGAL (ada PUT /issue).
+    assert.equal(
+      putCalls(fake.calls).filter((c) => c.path.startsWith('/rest/api/3/issue/')).length,
+      0,
+    );
   });
 });

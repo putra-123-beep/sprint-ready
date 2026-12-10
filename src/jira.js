@@ -601,22 +601,42 @@ async function fetchProjectInfo(request, projectKey) {
 
 // Field estimasi dari konfigurasi board (Agile API), atau null kalau tidak
 // bisa ditentukan: tidak ada board, estimasi berbasis waktu (bukan field),
-// field-nya bukan kandidat story point, atau API gagal (endpoint Agile
-// belum pernah terbukti jalan live di app ini — karena itu best-effort).
+// field-nya bukan kandidat story point, atau API gagal. Setiap kegagalan
+// dicatat SATU baris info dengan alasannya — aturan ini diam-diam
+// mengembalikan null di ronde 3 dan tidak ada yang tahu kenapa, jadi
+// penyebabnya harus terlihat di Forge logs (lihat verifikasi live 13:25
+// WIB: tidak satu pun baris "(board)" muncul, semua resolve jatuh ke
+// "(project-type)").
 async function resolveBoardEstimationField(request, projectKey, fieldIds) {
   try {
     const boards = await request('GET',
       `/rest/agile/1.0/board?projectKeyOrId=${encodeURIComponent(projectKey)}&maxResults=5`);
     const board = (boards.values || [])[0];
-    if (!board) return null;
+    if (!board) {
+      console.info(`Sprint Ready: no Agile board found for ${projectKey} — board rule skipped`);
+      return null;
+    }
     const config = await request('GET', `/rest/agile/1.0/board/${board.id}/configuration`);
     const estimation = config && config.estimation;
-    if (!estimation || estimation.type !== 'field') return null;
+    if (!estimation || estimation.type !== 'field') {
+      console.info(`Sprint Ready: board ${board.id} estimation is not field-based`
+        + ` (${estimation ? estimation.type : 'none'}) — board rule skipped`);
+      return null;
+    }
     const fieldId = estimation.field && estimation.field.fieldId;
-    if (!fieldId) return null;
-    if (!storyPointCandidateIds(fieldIds).includes(fieldId)) return null;
+    if (!fieldId) {
+      console.info(`Sprint Ready: board ${board.id} estimation has no fieldId — board rule skipped`);
+      return null;
+    }
+    if (!storyPointCandidateIds(fieldIds).includes(fieldId)) {
+      console.info(`Sprint Ready: board ${board.id} estimation field ${fieldId}`
+        + ' is not a story point candidate — board rule skipped');
+      return null;
+    }
     return fieldId;
-  } catch (_e) {
+  } catch (e) {
+    console.info(`Sprint Ready: Agile board config lookup failed for ${projectKey}`
+      + ` (${e.message}) — board rule skipped`);
     return null;
   }
 }
@@ -676,78 +696,47 @@ async function fetchIssueRaw(request, issueKey, fieldIds) {
     + `?fields=${issueFields(fieldIds).join(',')}`);
 }
 
-// Set story point issue. Field story point harus ditemukan dulu di site ini;
-// kalau tidak ada, lempar error yang jelas, jangan tulis ke field sembarangan.
+// Set estimasi board sebuah issue lewat Agile API
+// (PUT /rest/agile/1.0/issue/{key}/estimate, body {value}).
 //
-// Langkahnya (sengaja berurutan, bukan satu PUT buta):
-//  1. Discovery: semua kandidat story point site-wide (berperingkat).
-//  2. Field otoritatif proyek ini (lihat
-//     resolveAuthoritativeStoryPointField): field yang dipakai board —
-//     dari konfigurasi board, tipe proyek, atau editmeta. Field ini HARUS
-//     bisa diedit di issue ini; kalau tidak, lempar error yang jelas
-//     TANPA menulis ke field lain (menulis ke field lain adalah bug
-//     aslinya: PUT sukses ke field yang tidak dibaca board = sukses
-//     palsu). Kalau field otoritatif tidak bisa ditentukan sama sekali,
-//     jatuh ke kandidat berperingkat terbaik yang ada di editmeta
-//     (perilaku ronde 2) — kalau itu pun tidak ada -> error jelas.
-//  3. PUT nilai ke field target.
-//  4. VERIFIKASI: baca ulang issue, pastikan field target berisi angka
-//     yang sama. Kalau tidak -> error (jangan laporkan sukses palsu
-//     seperti bug lama, yang PUT-nya sukses tapi board tetap kosong).
-//  5. Bersihkan salinan nyasar: kalau kandidat LAIN di issue ini berisi
-//     nilai yang SAMA dengan yang baru di-Approve (hampir pasti sisa
-//     tulis buggy lama ke field yang salah — kasus SRD-7: field rank 0
-//     berisi 5 padahal board membaca rank 2), kosongkan kandidat itu
-//     (PUT null) supaya jalur baca tidak lagi mengambil nilai dari field
-//     yang salah. Hanya nilai yang SAMA yang dibersihkan — nilai yang
-//     BERBEDA dibiarkan (bisa jadi data asli dari konteks lain) dan
-//     dicatat warn. Gagal membersihkan tidak menggagalkan operasi:
-//     tulis utamanya sudah terverifikasi, jadi hanya warn di log.
-async function applyEstimate(request, issueKey, points) {
-  if (typeof issueKey !== 'string' || !issueKey.trim()) {
-    throw new Error('issueKey is required');
-  }
-  if (typeof points !== 'number' || !Number.isFinite(points) || points <= 0 || points > 100) {
-    throw new Error('points must be a number between 1 and 100');
-  }
-  const key = issueKey.trim().toUpperCase();
-  const fieldIds = await discoverFields(request);
-  const candidates = storyPointCandidateIds(fieldIds);
-  if (!candidates.length) {
-    throw new Error('Story point field not found on this site — cannot set an estimate');
-  }
-  const editable = await fetchIssueEditMeta(request, key);
-  const authoritative = await resolveAuthoritativeStoryPointField(
-    request, projectKeyOfIssueKey(key), fieldIds, [key]);
-  let target = null;
-  if (authoritative) {
-    if (!editable.has(authoritative)) {
-      throw new Error(
-        `Cannot set an estimate on ${key}: the story point field used by`
-        + ` this project (${authoritative}) is not editable on this issue`
-        + ' — check the issue edit screen / your permissions',
-      );
-    }
-    target = authoritative;
-  } else {
-    target = pickEditableStoryPointField(candidates, editable);
-  }
-  if (!target) {
-    throw new Error(
-      `No story point field is editable on ${key} — cannot set an estimate`
-      + ' (check the issue edit screen / your permissions)',
-    );
-  }
-  await request('PUT', `/rest/api/3/issue/${encodeURIComponent(key)}`, {
-    fields: { [target]: points },
-  });
+// Ini cara RESMI mengatur estimasi yang dibaca board — dan satu-satunya
+// jalan saat field story point board tidak ada di layar edit issue
+// (lihat applyEstimate): di Jira Cloud, field Story Points proyek
+// company-managed bisa diedit lewat board/backlog dan tampilan issue,
+// tapi TIDAK muncul di editmeta (layar edit klasik) — sehingga PUT
+// /rest/api/3/issue tidak bisa dipakai untuknya. Endpoint ini menulis
+// nilai ke field estimasi yang dikonfigurasi board, apa pun layar
+// editnya. Respons 204 (tanpa isi) berarti sukses; pemanggil HARUS
+// memverifikasi dengan membaca ulang issue (lihat
+// verifyEstimateWriteAndCleanup) karena endpoint ini tidak mengembalikan
+// nilai yang ditulis. Melempar kalau endpoint gagal (mis. Agile API
+// tidak tersedia) — pemanggil yang memutuskan apa yang terjadi sesudahnya.
+async function setIssueEstimation(request, issueKey, points) {
+  await request('PUT',
+    `/rest/agile/1.0/issue/${encodeURIComponent(issueKey)}/estimate`,
+    { value: points });
+}
+
+// Verifikasi tulis estimasi + bersihkan salinan nyasar — dipakai KEDUA
+// jalur tulis applyEstimate (PUT /issue dan endpoint estimasi Agile).
+// Membaca ulang issue dan memastikan field target berisi angka yang sama;
+// kalau tidak -> error (jangan laporkan sukses palsu seperti bug lama,
+// yang PUT-nya sukses tapi board tetap kosong). Sesudah terverifikasi,
+// kandidat LAIN yang berisi nilai yang SAMA dengan yang baru di-Approve
+// dikosongkan (PUT null) — hampir pasti sisa tulis buggy lama ke field
+// yang salah (kasus SRD-7: field rank 0 berisi 5 padahal board membaca
+// field lain). Hanya nilai yang SAMA yang dibersihkan — nilai yang
+// BERBEDA dibiarkan (bisa jadi data asli dari konteks lain) dan dicatat
+// warn. Gagal membersihkan tidak menggagalkan operasi: tulis utamanya
+// sudah terverifikasi, jadi hanya warn di log. Mengembalikan daftar
+// field salinan yang dibersihkan.
+async function verifyEstimateWriteAndCleanup(request, key, fieldIds, candidates, target, points) {
   const after = await fetchIssueRaw(request, key, fieldIds);
   const written = toStoryPoints((after.fields || {})[target]);
   if (written !== points) {
     throw new Error(
-      `Estimate write could not be verified on ${key}:`
-      + ` field ${target} reads ${written === null ? 'empty' : written}`
-      + ` after writing ${points} — estimate not applied`,
+      `Estimate write could not be verified on ${key}: field ${target} reads`
+      + ` ${written === null ? 'empty' : written} after writing ${points}`,
     );
   }
   const cleared = [];
@@ -768,6 +757,98 @@ async function applyEstimate(request, issueKey, points) {
         + ` on field ${other} — left untouched`);
     }
   }
+  return cleared;
+}
+
+// Set story point issue. Field story point harus ditemukan dulu di site ini;
+// kalau tidak ada, lempar error yang jelas, jangan tulis ke field sembarangan.
+//
+// Langkahnya (sengaja berurutan, bukan satu PUT buta):
+//  1. Discovery: semua kandidat story point site-wide (berperingkat).
+//  2. Field otoritatif proyek ini (lihat
+//     resolveAuthoritativeStoryPointField): field yang dipakai board —
+//     dari konfigurasi board, tipe proyek, atau editmeta.
+//  3. Tulis — DUA jalur, dipilih dari apakah field otoritatif ada di
+//     layar edit issue ini (editmeta):
+//     a. Ada -> PUT /rest/api/3/issue seperti biasa (jalan di semua site
+//        yang field-nya ada di layar edit).
+//     b. Tidak ada -> endpoint estimasi Agile (setIssueEstimation).
+//        Ini BUKAN menulis ke field lain (bug aslinya): endpoint ini
+//        menulis nilai estimasi board itu sendiri. Perilaku ini NORMAL
+//        di Jira Cloud untuk field Story Points proyek company-managed —
+//        field-nya bisa diedit lewat board/backlog dan tampilan issue,
+//        tapi tidak muncul di editmeta, jadi PUT /issue tidak bisa
+//        dipakai. Kalau endpoint ini gagal, lempar error yang jelas.
+//  4. VERIFIKASI (kedua jalur): baca ulang issue, pastikan field target
+//     berisi angka yang sama. Kalau tidak -> error (jangan laporkan
+//     sukses palsu seperti bug lama, yang PUT-nya sukses tapi board
+//     tetap kosong).
+//  5. Bersihkan salinan nyasar (lihat verifyEstimateWriteAndCleanup).
+//
+// Kalau field otoritatif tidak bisa ditentukan sama sekali, jatuh ke
+// kandidat berperingkat terbaik yang ada di editmeta (perilaku ronde 2)
+// — kalau itu pun tidak ada -> error jelas.
+//
+// Pesan error di sini sengaja PENDEK: UI memotong pesan panjang
+// (verifikasi live 13:25 WIB: pesan terpotong di "check t..."), jadi
+// detail lengkap (field apa, jalur apa) dicatat di console.info/warn
+// supaya terlihat di Forge logs.
+async function applyEstimate(request, issueKey, points) {
+  if (typeof issueKey !== 'string' || !issueKey.trim()) {
+    throw new Error('issueKey is required');
+  }
+  if (typeof points !== 'number' || !Number.isFinite(points) || points <= 0 || points > 100) {
+    throw new Error('points must be a number between 1 and 100');
+  }
+  const key = issueKey.trim().toUpperCase();
+  const fieldIds = await discoverFields(request);
+  const candidates = storyPointCandidateIds(fieldIds);
+  if (!candidates.length) {
+    throw new Error('Story point field not found on this site — cannot set an estimate');
+  }
+  const editable = await fetchIssueEditMeta(request, key);
+  const authoritative = await resolveAuthoritativeStoryPointField(
+    request, projectKeyOfIssueKey(key), fieldIds, [key]);
+  let target = null;
+  if (authoritative) {
+    if (editable.has(authoritative)) {
+      target = authoritative;
+    } else {
+      // Field board tidak ada di layar edit issue ini — tulis lewat
+      // endpoint estimasi Agile (lihat setIssueEstimation), lalu
+      // verifikasi. Bukan menulis ke field lain: endpoint ini mengatur
+      // estimasi board itu sendiri.
+      console.info(`Sprint Ready: ${key} estimate field ${authoritative}`
+        + ' not on edit screen — writing via Agile estimate endpoint');
+      try {
+        await setIssueEstimation(request, key, points);
+      } catch (e) {
+        console.warn(`Sprint Ready: Agile estimate endpoint failed for ${key}`
+          + ` (field ${authoritative}): ${e.message}`);
+        throw new Error(
+          `Cannot set an estimate on ${key}: field ${authoritative}`
+          + ' is not editable and the board estimation update failed',
+        );
+      }
+      const cleared = await verifyEstimateWriteAndCleanup(
+        request, key, fieldIds, candidates, authoritative, points);
+      console.info(`Sprint Ready: estimate ${points} applied on ${key}`
+        + ` via Agile estimate endpoint (field ${authoritative})`);
+      return { issueKey: key, points, fieldId: authoritative, cleared };
+    }
+  } else {
+    target = pickEditableStoryPointField(candidates, editable);
+  }
+  if (!target) {
+    throw new Error(`No story point field is editable on ${key}`);
+  }
+  await request('PUT', `/rest/api/3/issue/${encodeURIComponent(key)}`, {
+    fields: { [target]: points },
+  });
+  const cleared = await verifyEstimateWriteAndCleanup(
+    request, key, fieldIds, candidates, target, points);
+  console.info(`Sprint Ready: estimate ${points} applied on ${key}`
+    + ` via issue PUT (field ${target})`);
   return { issueKey: key, points, fieldId: target, cleared };
 }
 
@@ -849,6 +930,7 @@ module.exports = {
   fetchBacklog,
   fetchIssueByKey,
   fetchVelocity,
+  setIssueEstimation,
   applyEstimate,
   addIssuesToSprint,
 };

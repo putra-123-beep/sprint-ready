@@ -6,6 +6,11 @@
 // hak akses user atas proyek/issue yang diminta.
 
 const api = require('@forge/api');
+// `route` adalah named export (template tag) dari @forge/api — WAJIB
+// di-import eksplisit. Tanpa ini setiap pemanggilan Jira gagal dengan
+// `ReferenceError: route is not defined` (bug E2E: Rovo + semua permukaan
+// yang memanggil Jira lewat adapter ini).
+const { route } = api;
 
 async function requestJira(method, path, body) {
   const res = await api.asUser().requestJira(route`${path}`, {

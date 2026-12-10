@@ -6,7 +6,12 @@
 //  - applyEstimate / addToSprint: TULIS — hanya dipanggil setelah user
 //    menekan tombol Approve di UI. Tidak ada write otomatis di app ini.
 
-const Resolver = require('@forge/resolver');
+// @forge/resolver v2 mengekspor constructor lewat `.default`:
+// require('@forge/resolver') mengembalikan { makeResolver, default }.
+// `new Resolver()` tanpa .default melempar "Resolver is not a constructor"
+// saat modul ini dimuat — dan karena project page + issue panel memakai
+// resolver ini, keduanya gagal total (bug E2E).
+const Resolver = require('@forge/resolver').default;
 const service = require('./service');
 const { requestJira } = require('./forge-jira');
 

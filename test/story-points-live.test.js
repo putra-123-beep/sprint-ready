@@ -110,8 +110,10 @@ describe('story point live: dua field mirip, yang terisi bukan rank 0', () => {
   it('search ketat: discovery meminta SEMUA kandidat, nilai 3 terbaca', async () => {
     const fake = makeStrictRequest(LIVE_FIELDS, [liveIssue()]);
     const ids = await jira.discoverFields(fake.request);
-    // Kandidat terbaik tetap 10016 (kompatibel: applyEstimate menulis ke sini),
-    // tapi daftar kandidat harus memuat keduanya.
+    // Kandidat terbaik tetap 10016, tapi daftar kandidat harus memuat
+    // keduanya. (Catatan: sejak fix 10 Des 2026, applyEstimate TIDAK lagi
+    // menulis ke kandidat terbaik secara buta — target tulis ditentukan
+    // per issue lewat editmeta, lihat test/apply-estimate-write.test.js.)
     assert.equal(ids.storyPoints, 'customfield_10016');
     assert.deepEqual(ids.storyPointCandidates,
       ['customfield_10016', 'customfield_10026']);

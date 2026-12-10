@@ -88,8 +88,17 @@ async function discoverFields(request) {
   // item -> panel PLAT-33255 tetap 35/100 dan sprint plan men-defer
   // semua item (bug E2E ronde 4). Karena itu search meminta SEMUA
   // kandidat dan normalizeIssue membaca nilai non-null pertama (lihat
-  // storyPointsValue di bawah). `storyPoints` (id terbaik) tetap ada
-  // buat kompatibilitas + sebagai target tulis applyEstimate.
+  // storyPointsValue di bawah). `storyPoints` (id terbaik) tetap ada buat
+  // kompatibilitas — tapi BUKAN lagi target tulis applyEstimate. Menulis ke id terbaik ternyata SALAH
+  // di site dengan dua field mirip: di demo site, 'Story point estimate'
+  // (rank 0) adalah field proyek team-managed yang KOSONG di issue
+  // company-managed SRD, sementara board SRD membaca 'Story Points'
+  // (rank 2). applyEstimate lama menulis ke rank 0 — PUT sukses, History
+  // mencatat "Story point estimate — None → 5", panel membaca nilai itu
+  // ("already set", Ready 100/100), tapi field Story Points asli di
+  // issue + badge backlog tetap kosong (bug terverifikasi live 10 Des
+  // 2026, 12:50 WIB). Target tulis kini ditentukan per issue lewat
+  // editmeta (lihat fetchIssueEditMeta + applyEstimate di bawah).
   const ranked = [];
   for (const f of list) {
     const rank = storyPointsRank(f);
@@ -413,9 +422,55 @@ async function fetchVelocity(request, projectKey) {
 }
 
 // ---- Tulis (HANYA dipanggil setelah persetujuan user di UI) ----------------
+// Field story point yang BOLEH ditulis di issue ini — dari editmeta
+// (GET /rest/api/3/issue/{key}/editmeta). Editmeta berisi field yang ada
+// di layar edit issue ini, jadi field itulah yang dipakai proyek/board
+// issue tersebut — BUKAN sekadar field pertama yang namanya cocok di
+// daftar site-wide. Inilah pembeda yang memperbaiki bug 10 Des 2026:
+// daftar site-wide punya dua field mirip ('Story point estimate' rank 0
+// dan 'Story Points' rank 2), tapi editmeta issue company-managed SRD
+// hanya memuat 'Story Points' — field team-managed rank 0 tidak ada di
+// sana, jadi PUT ke rank 0 menyimpan nilai ke field yang tidak dibaca
+// board (sukses palsu). Mengembalikan Set berisi id field yang bisa
+// diedit di issue ini (kunci objek `fields` di respons editmeta).
+async function fetchIssueEditMeta(request, issueKey) {
+  const meta = await request('GET',
+    `/rest/api/3/issue/${encodeURIComponent(issueKey)}/editmeta`);
+  const fields = (meta && meta.fields) || {};
+  return new Set(Object.keys(fields));
+}
+
+// GET mentah satu issue (JSON Jira apa adanya, tanpa normalisasi) —
+// dipakai applyEstimate buat VERIFIKASI tulis: yang dicek adalah nilai
+// di field target persis, bukan nilai hasil storyPointsValue (yang
+// membaca kandidat pertama yang berisi angka — termasuk field yang salah).
+async function fetchIssueRaw(request, issueKey, fieldIds) {
+  return request('GET',
+    `/rest/api/3/issue/${encodeURIComponent(issueKey)}`
+    + `?fields=${issueFields(fieldIds).join(',')}`);
+}
+
 // Set story point issue. Field story point harus ditemukan dulu di site ini;
 // kalau tidak ada, lempar error yang jelas, jangan tulis ke field sembarangan.
-
+//
+// Langkahnya (sengaja berurutan, bukan satu PUT buta):
+//  1. Discovery: semua kandidat story point site-wide (berperingkat).
+//  2. Editmeta issue ini: target tulis = kandidat berperingkat TERBAIK
+//     yang ADA di editmeta (bisa diedit di issue ini). Kalau tidak ada
+//     satu pun kandidat di editmeta -> error jelas, tanpa PUT.
+//  3. PUT nilai ke field target.
+//  4. VERIFIKASI: baca ulang issue, pastikan field target berisi angka
+//     yang sama. Kalau tidak -> error (jangan laporkan sukses palsu
+//     seperti bug lama, yang PUT-nya sukses tapi board tetap kosong).
+//  5. Bersihkan salinan nyasar: kalau kandidat LAIN di issue ini berisi
+//     nilai yang SAMA dengan yang baru di-Approve (hampir pasti sisa
+//     tulis buggy lama ke field yang salah — kasus SRD-7: field rank 0
+//     berisi 5 padahal board membaca rank 2), kosongkan kandidat itu
+//     (PUT null) supaya jalur baca tidak lagi mengambil nilai dari field
+//     yang salah. Hanya nilai yang SAMA yang dibersihkan — nilai yang
+//     BERBEDA dibiarkan (bisa jadi data asli dari konteks lain) dan
+//     dicatat warn. Gagal membersihkan tidak menggagalkan operasi:
+//     tulis utamanya sudah terverifikasi, jadi hanya warn di log.
 async function applyEstimate(request, issueKey, points) {
   if (typeof issueKey !== 'string' || !issueKey.trim()) {
     throw new Error('issueKey is required');
@@ -423,19 +478,62 @@ async function applyEstimate(request, issueKey, points) {
   if (typeof points !== 'number' || !Number.isFinite(points) || points <= 0 || points > 100) {
     throw new Error('points must be a number between 1 and 100');
   }
+  const key = issueKey.trim().toUpperCase();
   const fieldIds = await discoverFields(request);
-  if (!fieldIds.storyPoints) {
+  const candidates = storyPointCandidateIds(fieldIds);
+  if (!candidates.length) {
     throw new Error('Story point field not found on this site — cannot set an estimate');
   }
-  await request('PUT', `/rest/api/3/issue/${encodeURIComponent(issueKey)}`, {
-    fields: { [fieldIds.storyPoints]: points },
+  const editable = await fetchIssueEditMeta(request, key);
+  const target = candidates.find((id) => editable.has(id)) || null;
+  if (!target) {
+    throw new Error(
+      `No story point field is editable on ${key} — cannot set an estimate`
+      + ' (check the issue edit screen / your permissions)',
+    );
+  }
+  await request('PUT', `/rest/api/3/issue/${encodeURIComponent(key)}`, {
+    fields: { [target]: points },
   });
-  return { issueKey, points, fieldId: fieldIds.storyPoints };
+  const after = await fetchIssueRaw(request, key, fieldIds);
+  const written = toStoryPoints((after.fields || {})[target]);
+  if (written !== points) {
+    throw new Error(
+      `Estimate write could not be verified on ${key}:`
+      + ` field ${target} reads ${written === null ? 'empty' : written}`
+      + ` after writing ${points} — estimate not applied`,
+    );
+  }
+  const cleared = [];
+  for (const other of candidates) {
+    if (other === target) continue;
+    if (toStoryPoints((after.fields || {})[other]) === points) {
+      try {
+        await request('PUT', `/rest/api/3/issue/${encodeURIComponent(key)}`, {
+          fields: { [other]: null },
+        });
+        cleared.push(other);
+      } catch (e) {
+        console.warn(`Sprint Ready: could not clear stray story point value`
+          + ` on ${key} field ${other}: ${e.message}`);
+      }
+    } else if (toStoryPoints((after.fields || {})[other]) !== null) {
+      console.warn(`Sprint Ready: ${key} has a different story point value`
+        + ` on field ${other} — left untouched`);
+    }
+  }
+  return { issueKey: key, points, fieldId: target, cleared };
 }
 
 // Pindahkan issue ke sprint: pakai sprint future pertama (sprint yang sedang
 // direncanakan), kalau tidak ada pakai sprint aktif, kalau tidak ada sama
 // sekali buat sprint baru bernama "Sprint Ready <tanggal>".
+// Sama seperti applyEstimate, sukses POST saja tidak cukup: setelah
+// memindahkan, isi sprint dibaca ulang dan SEMUA issue yang dipindah
+// harus ada di sana — kalau ada yang hilang, lempar error yang menyebut
+// key-nya (jangan laporkan sukses palsu). Paginasi dibaca sampai 2 halaman
+// (200 issue) supaya sprint yang sudah berisi >100 issue tidak membuat
+// verifikasi gagal palsu.
 async function addIssuesToSprint(request, projectKey, issueKeys) {
   if (!Array.isArray(issueKeys) || issueKeys.length === 0) {
     throw new Error('issueKeys must be a non-empty array');
@@ -456,17 +554,40 @@ async function addIssuesToSprint(request, projectKey, issueKeys) {
     });
   }
   await request('POST', `/rest/agile/1.0/sprint/${sprint.id}/issue`, { issues: issueKeys });
+  const wanted = new Set(issueKeys.map((k) => String(k).trim().toUpperCase()));
+  const found = new Set();
+  let startAt = 0;
+  for (let page = 0; page < 2 && found.size < wanted.size; page += 1) {
+    const pageData = await request('GET',
+      `/rest/agile/1.0/sprint/${sprint.id}/issue?maxResults=100&startAt=${startAt}`);
+    const items = (pageData && pageData.issues) || [];
+    for (const item of items) {
+      if (item && item.key) found.add(String(item.key).toUpperCase());
+    }
+    if (items.length < 100) break;
+    startAt += 100;
+  }
+  const missing = [...wanted].filter((k) => !found.has(k));
+  if (missing.length) {
+    throw new Error(
+      `Issues not found in sprint "${sprint.name}" after moving: ${missing.join(', ')}`
+      + ' — sprint move not verified',
+    );
+  }
   return {
     sprintId: sprint.id,
     sprintName: sprint.name,
     sprintState: sprint.state || 'future',
     moved: issueKeys,
+    verified: true,
   };
 }
 
 module.exports = {
   adfToText,
   discoverFields,
+  fetchIssueEditMeta,
+  fetchIssueRaw,
   normalizeIssue,
   normalizeLinks,
   extractAcceptanceCriteria,

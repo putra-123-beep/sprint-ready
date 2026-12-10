@@ -52,6 +52,9 @@ function toJiraJson(issue) {
 function makeFake({ boards = [{ id: 1, name: 'SR board' }] } = {}) {
   const calls = [];
   const jiraIssues = fixture.issues.map(toJiraJson);
+  // Anggota sprint per id (dicatat saat POST .../sprint/{id}/issue, dibaca
+  // saat GET .../sprint/{id}/issue) — dipakai verifikasi addIssuesToSprint.
+  const sprintMembers = new Map();
   async function request(method, path, body) {
     calls.push({ method, path, body });
     if (method === 'GET' && path === '/rest/api/3/field') {
@@ -60,6 +63,18 @@ function makeFake({ boards = [{ id: 1, name: 'SR board' }] } = {}) {
         { id: 'customfield_10099', name: 'Acceptance Criteria', schema: { type: 'string' } },
         { id: 'summary', name: 'Summary', schema: { type: 'string' } },
       ];
+    }
+    // Editmeta HARUS dicek sebelum GET issue biasa: path-nya juga diawali
+    // '/rest/api/3/issue/'. Fixture ini hanya punya satu field story point
+    // (customfield_10016) dan field itu bisa diedit di issue.
+    if (method === 'GET' && path.includes('/editmeta')) {
+      return {
+        fields: {
+          summary: { required: false, schema: { type: 'string' } },
+          customfield_10016: { required: false, schema: { type: 'number' } },
+          customfield_10099: { required: false, schema: { type: 'string' } },
+        },
+      };
     }
     if (method === 'POST' && path === '/rest/api/3/search/jql') {
       let list = jiraIssues;
@@ -95,8 +110,36 @@ function makeFake({ boards = [{ id: 1, name: 'SR board' }] } = {}) {
     if (method === 'GET' && path.includes('/sprint/11/issue')) {
       return { issues: jiraIssues.slice(0, 3) }; // SR-1..SR-3 Done: 5+5+3 = 13
     }
-    if (method === 'PUT' && path.startsWith('/rest/api/3/issue/')) return null;
-    if (method === 'POST' && path.endsWith('/issue')) return null;
+    // GET isi sprint lain (verifikasi addIssuesToSprint): kembalikan issue
+    // yang tercatat lewat POST ke sprint itu (di bawah).
+    if (method === 'GET' && /\/sprint\/\d+\/issue/.test(path)) {
+      const sprintId = path.match(/\/sprint\/(\d+)\/issue/)[1];
+      const keys = sprintMembers.get(sprintId) || [];
+      return {
+        issues: keys.map((k) => {
+          const found = jiraIssues.find((i) => i.key === k);
+          return found || { key: k, fields: { status: { statusCategory: { key: 'new' } } } };
+        }),
+      };
+    }
+    // PUT issue: PERSISTEN — ubah store supaya GET berikutnya (verifikasi
+    // applyEstimate) membaca nilai yang baru ditulis, seperti API asli.
+    if (method === 'PUT' && path.startsWith('/rest/api/3/issue/')) {
+      const key = decodeURIComponent(path.split('/rest/api/3/issue/')[1].split('?')[0]);
+      const found = jiraIssues.find((i) => i.key === key);
+      if (found && body && body.fields) Object.assign(found.fields, body.fields);
+      return null;
+    }
+    // POST tambah issue ke sprint: catat anggotanya (lihat GET di atas).
+    if (method === 'POST' && path.endsWith('/issue')) {
+      const sprintId = (path.match(/\/sprint\/(\d+)\/issue/) || [])[1];
+      if (sprintId && body && Array.isArray(body.issues)) {
+        const cur = sprintMembers.get(sprintId) || [];
+        for (const k of body.issues) if (!cur.includes(k)) cur.push(k);
+        sprintMembers.set(sprintId, cur);
+      }
+      return null;
+    }
     if (method === 'POST' && path === '/rest/agile/1.0/sprint') {
       return { id: 21, name: 'Sprint Ready 2026-12-10', state: 'future' };
     }
@@ -268,7 +311,9 @@ describe('jira: tulis (human gate)', () => {
   it('applyEstimate: PUT ke field story point yang ditemukan, kembalikan hasil', async () => {
     const { request, calls } = makeFake();
     const r = await service.applyEstimate(request, 'SR-7', 5);
-    assert.deepEqual(r, { issueKey: 'SR-7', points: 5, fieldId: 'customfield_10016' });
+    assert.deepEqual(r, {
+      issueKey: 'SR-7', points: 5, fieldId: 'customfield_10016', cleared: [],
+    });
     const put = calls.find((c) => c.method === 'PUT');
     assert.equal(put.path, '/rest/api/3/issue/SR-7');
     assert.deepEqual(put.body, { fields: { customfield_10016: 5 } });

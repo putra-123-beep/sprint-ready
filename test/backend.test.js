@@ -133,7 +133,9 @@ describe('resolvers: handler + 5 route terdefinisi', () => {
   it('applyEstimate: SR-7 5 pts -> PUT tercatat, hasil dikembalikan', async () => {
     recordedCalls = [];
     const r = await invoke('applyEstimate', { issueKey: 'SR-7', points: 5 });
-    assert.deepEqual(r, { issueKey: 'SR-7', points: 5, fieldId: 'customfield_10016' });
+    assert.deepEqual(r, {
+      issueKey: 'SR-7', points: 5, fieldId: 'customfield_10016', cleared: [],
+    });
     const put = recordedCalls.find((c) => c.method === 'PUT');
     assert.equal(put.path, '/rest/api/3/issue/SR-7');
     assert.deepEqual(put.body, { fields: { customfield_10016: 5 } });

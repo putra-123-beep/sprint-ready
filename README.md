@@ -83,7 +83,7 @@ the project page and issue panel work fully.
 ## Status
 
 - Production deployed: **v2.0.0**; development: **v3.7.0**
-- **124/124 automated tests** passing (`node:test`), covering the engine,
+- **159/159 automated tests** passing (`node:test`), covering the engine,
   handlers, backend wiring, and regression tests for every live bug found
   during end-to-end testing
 - End-to-end verified on a real demo site and a free dev site, including the
